@@ -37,7 +37,7 @@ ADMIN_API_CLIENT_SECRET=… node scripts/register-iya-sts-client.mjs
 
 - creates the public client (`token_endpoint_auth_method: none`) with the file's redirect URI and post-logout redirect URI, and the file's scopes. A native app needs no CORS origin;
 - adds the client to `SSF_READ` and `SSF_MANAGE`, for whichever of `ssf.read` and `ssf.manage` the file asks for (iya-sts issues each only when the application is a member of the role and the person is in its group, `ssf-read` or `ssf-manage`);
-- creates a test user, `caep-demo-user`, in those groups. Its password is `CAEP_DEMO_USER_PASSWORD`, or one is generated and printed once. iya-sts asks for a generated password to be changed at the first sign-in.
+- creates a test user, `caep-demo-user`, in those groups. Its password is `CAEP_DEMO_USER_PASSWORD`, or one is generated and written to `generated/caep-demo-user.password` (mode 0600); only that path is printed. iya-sts asks for a generated password to be changed at the first sign-in.
 
 | Option | Use |
 |---|---|
