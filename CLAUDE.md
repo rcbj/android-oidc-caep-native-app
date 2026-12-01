@@ -16,7 +16,7 @@ minSdk 28, compileSdk 37.1 (Compose BOM 2026.11 requires 37.1), AGP 9.5 with its
 | `demo` | The Compose demo (`net.rcbj.caepdemo`): `DemoModel.kt` is the Swift demo's `DemoModel`, `MainActivity.kt` its views. |
 | `scripts/register-iya-sts-client.mjs` | Registers the demo's public client on iya-sts from `demo/src/main/assets/oidc_configuration.json`, grants the SSF roles, creates the test user. Needs `ADMIN_API_CLIENT_SECRET`. |
 | `scripts/live_iya_sts.py` | The live test's driver: a fresh iya-sts, the registration of a new MFA test user, and `LiveIyaSTSTests` with the Gradle wrapper. |
-| `scripts/setup-emulator.sh` | Run after each emulator start: `adb reverse` for iya-sts's port, iya-sts's root CA into the demo's assets (gitignored), Chrome's `--ignore-certificate-errors-spki-list` for that CA's keys only. |
+| `scripts/setup-emulator.sh` | Starts the AVD headless (`-no-window -no-audio -gpu swiftshader`) when no device is connected, then `adb reverse` for iya-sts's port, iya-sts's root CA into the demo's assets (gitignored), Chrome's `--ignore-certificate-errors-spki-list` for that CA's keys only. |
 | `Dockerfile` | `docker build --target test .` runs the unit suite in a container. |
 | `Documentation` | `android-app-guide.md` (the Swift `native-app-guide.md`'s counterpart) and `reference.md`. Every API name in them is the Kotlin source's; change them with the API. |
 | `docs` | The GitHub Pages site (Jekyll, minima with a sidebar): `index.md`, `demo.md`, `development.md`, `android.md` (every difference from the Swift library). |
@@ -55,7 +55,7 @@ The test is the Swift `LiveIyaSTSTests` plus the MFA pattern every iya-sts MFA t
 
 ## The emulator and iya-sts
 
-- The demo's provider is iya-sts at `https://localhost:8081`, reached through `adb reverse`, so the issuer in the metadata is the URL the app uses.
+- The demo's provider is iya-sts at `https://localhost:8081`, reached through `adb reverse`, so the issuer in the metadata is the URL the app uses. `scripts/setup-emulator.sh` starts `pixel_api37` with `-no-window` so the emulator does not open a desktop window. A device that is already connected is left as it is; a windowed emulator cannot be switched to headless without stopping it.
 - `oauth2.parRequestUriLifetimeS` (default 60 s) bounds the WHOLE sign-in, password, second factor and consent included; a person working through iya-sts's screens needs more. The 8081 instance runs with 600.
 - A browser step driven by a script (Chrome DevTools, `adb forward tcp:9333 localabstract:chrome_devtools_remote`) is not a user gesture: Chrome then asks "Continue to <app>?" before handing a redirect to the app. Submit the last step (consent's Allow) with a real tap (`adb shell input tap`) and the hand-off goes straight through.
 - A test user with a second factor has its TOTP secret enrolled at sign-in (iya-sts's `/authn-api/mfa/{id}/setup/totp` and `setup/confirm`) and its codes computed with `oathtool --totp -b <secret>`.

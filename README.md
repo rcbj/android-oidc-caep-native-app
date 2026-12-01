@@ -81,7 +81,7 @@ scripts/setup-emulator.sh                                             # after ea
 adb shell am start -n net.rcbj.caepdemo/.MainActivity
 ```
 
-`setup-emulator.sh` starts the emulator if needed, forwards the port, writes iya-sts's root CA into the demo's assets (the app trusts that root only), and tells Chrome on the emulator to accept certificates under that CA's keys only. To point the demo at another provider without rebuilding, push a configuration to `/sdcard/Android/data/net.rcbj.caepdemo/files/oidc_configuration.json`.
+`setup-emulator.sh` starts the emulator without a window if needed (`-no-window -no-audio -gpu swiftshader`), forwards the port, writes iya-sts's root CA into the demo's assets (the app trusts that root only), and tells Chrome on the emulator to accept certificates under that CA's keys only. To point the demo at another provider without rebuilding, push a configuration to `/sdcard/Android/data/net.rcbj.caepdemo/files/oidc_configuration.json`.
 
 ## Development setup
 
