@@ -18,7 +18,7 @@ scripts/setup-emulator.sh
 
 [`scripts/setup-emulator.sh`](https://github.com/rcbj/android-oidc-caep-native-app/blob/main/scripts/setup-emulator.sh) does four things:
 
-1. **Starts the emulator** (`AVD`, default `pixel_api37`) unless a device is already connected, and waits for it to boot.
+1. **Starts the emulator without a window** (`AVD`, default `pixel_api37`; `-no-window -no-audio -gpu swiftshader`) unless a device is already connected, and waits for it to boot. `adb` still reaches it.
 2. **Forwards iya-sts's port** with `adb reverse tcp:8081 tcp:8081` (`STS_PORT`), so that `https://localhost:8081` on the phone is iya-sts on the computer. The issuer in iya-sts's metadata is `https://localhost:8081`, so the app uses the very URL the issuer names. (`10.0.2.2`, the emulator's usual name for the host, would fail the issuer check.)
 3. **Saves iya-sts's root CA for the app.** It fetches the chain from `GET /tls/server-certificate` and writes its self-signed root to `demo/src/main/assets/sts-root.pem`, which the demo's configuration lists under `TrustedCertificates` with `TrustSystemRoots` false. TLS verification stays on, and the app trusts that root only. The file is gitignored.
 4. **Lets Chrome trust the same CA, and nothing else.** It writes `--ignore-certificate-errors-spki-list=<the CA keys' SHA-256 hashes>` to `/data/local/tmp/chrome-command-line`, which Chrome reads on a debuggable build such as the emulator's `google_apis` image, and restarts Chrome. The sign-in pages then load without a certificate warning. It also passes `--disable-fre --no-first-run`, so Chrome's welcome screens don't come in the way.
@@ -37,7 +37,7 @@ ADMIN_API_CLIENT_SECRET=… node scripts/register-iya-sts-client.mjs
 
 - creates the public client (`token_endpoint_auth_method: none`) with the file's redirect URI and post-logout redirect URI, and the file's scopes. A native app needs no CORS origin;
 - adds the client to `SSF_READ` and `SSF_MANAGE`, for whichever of `ssf.read` and `ssf.manage` the file asks for (iya-sts issues each only when the application is a member of the role and the person is in its group, `ssf-read` or `ssf-manage`);
-- creates a test user, `caep-demo-user`, in those groups. Its password is `CAEP_DEMO_USER_PASSWORD`, or one is generated and printed once. iya-sts asks for a generated password to be changed at the first sign-in.
+- creates a test user, `caep-demo-user`, in those groups. Its password is `CAEP_DEMO_USER_PASSWORD`, or one is generated and written to `generated/caep-demo-user.password` (mode 0600); only that path is printed. iya-sts asks for a generated password to be changed at the first sign-in.
 
 | Option | Use |
 |---|---|

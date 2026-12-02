@@ -4,7 +4,8 @@
 #
 # Gets the Android emulator ready to run the demo against a local iya-sts:
 #
-#   1. starts the emulator (AVD $AVD, default pixel_api37) unless a device is already connected, and waits for it;
+#   1. starts the emulator without a window (AVD $AVD, default pixel_api37; -no-window -no-audio
+#      -gpu swiftshader) unless a device is already connected, and waits for it;
 #   2. `adb reverse tcp:$STS_PORT tcp:$STS_PORT`, so that https://localhost:$STS_PORT on the phone is the
 #      iya-sts on this computer: the issuer in the metadata (https://localhost:8081) is then the URL the app uses;
 #   3. fetches the chain from GET /tls/server-certificate and writes its self-signed root to
@@ -32,8 +33,9 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 if ! "$ADB" get-state >/dev/null 2>&1; then
-  echo "Starting the emulator ($AVD)…"
-  nohup "$EMULATOR" -avd "$AVD" -no-boot-anim >"$WORK/../caep-demo-emulator.log" 2>&1 &
+  echo "Starting the emulator ($AVD) without a window…"
+  # Headless: a window on the desktop is disruptive, and this SDK's software renderer is -gpu swiftshader.
+  nohup "$EMULATOR" -avd "$AVD" -no-window -no-audio -no-boot-anim -gpu swiftshader >"$WORK/../caep-demo-emulator.log" 2>&1 &
 fi
 "$ADB" wait-for-device
 for _ in $(seq 1 150); do

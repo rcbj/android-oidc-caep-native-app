@@ -46,14 +46,15 @@
  *     ssf.read and ssf.manage the file's scopes name;
  *   - creates a test user (default caep-demo-user) when it is absent, and
  *     adds it to the groups ssf-read and ssf-manage. Its password is
- *     CAEP_DEMO_USER_PASSWORD, or one is generated and printed once. An
+ *     CAEP_DEMO_USER_PASSWORD, or one is generated and written to
+ *     generated/<user>.password (mode 0600); only the path is printed. An
  *     existing user keeps its password.
  */
 
-import { readFileSync } from 'node:fs';
+import { closeSync, fchmodSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import https from 'node:https';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
@@ -74,7 +75,8 @@ function usage() {
                  (default: ${DEFAULT_CONFIG})
   --test-user    The test user to create and add to ssf-read and ssf-manage
                  (default: caep-demo-user). Its password is $CAEP_DEMO_USER_PASSWORD,
-                 or one is generated and printed once.
+                 or one is generated and written to generated/<user>.password
+                 (mode 0600); only the path is printed.
   --no-test-user Do not create or change a test user.
 
 The management API secret is STS_ADMIN_API_CLIENT_SECRET or ADMIN_API_CLIENT_SECRET.`;
@@ -291,7 +293,10 @@ async function ensureTestUser(base, token, username, scopes) {
     const created = await admin(base, token, 'POST', '/users/create', body);
     if (!created.body.ok) throw new Error(`creating ${username} was refused: ${JSON.stringify(created.body).slice(0, 300)}`);
     console.log(`Created user ${username}.`);
-    if (created.body.password) console.log(`Generated password for ${username} (shown once): ${created.body.password}`);
+    if (created.body.password) {
+      const saved = writeGeneratedPassword(resolve(repoRoot, 'generated'), username, created.body.password);
+      console.log(`Generated a password for ${username}; it is in ${saved} (readable by you only).`);
+    }
     if (created.body.credentialError) console.warn(`WARNING: the password was not set: ${created.body.credentialError}`);
   }
   for (const { group } of SSF_ROLES.filter((r) => scopes.includes(r.scope))) {
@@ -338,7 +343,26 @@ async function main() {
   console.log(`auth:      ${show('oauthTokenEndpointAuthMethod')}`);
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+// A generated test-user password is written here and never printed.
+export function writeGeneratedPassword(directory, username, password) {
+  if (!username || username === '.' || username === '..' || /[\\/\0]/.test(username)) {
+    throw new Error('the test user name is not a file name');
+  }
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const target = resolve(directory, `${username}.password`);
+  const fd = openSync(target, 'w', 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    writeSync(fd, password.endsWith('\n') ? password : `${password}\n`);
+  } finally {
+    closeSync(fd);
+  }
+  return target;
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}
