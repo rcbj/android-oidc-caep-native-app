@@ -6,19 +6,13 @@ title: Development
 
 ## Tests
 
-From the repository root, on a machine with JDK 17 and the Android SDK:
-
-```sh
-./gradlew :library:testDebugUnitTest
-```
-
-Or anywhere with Docker, with nothing else installed:
+From the repository root, anywhere with Docker:
 
 ```sh
 docker build --target test .
 ```
 
-The `test` stage of the [`Dockerfile`](https://github.com/rcbj/android-oidc-caep-native-app/blob/main/Dockerfile) installs JDK 17, the Android command-line tools (pinned by SHA-256), platform `android-37.1` and build-tools 36, and runs the same Gradle task.
+The `test` stage of the [`Dockerfile`](https://github.com/rcbj/android-oidc-caep-native-app/blob/main/Dockerfile) installs JDK 17, the Android command-line tools (pinned by SHA-256), platform `android-37.1` and build-tools 36, runs `:library:testDebugUnitTest`, and builds the debug demo (`:demo:assembleDebug`).
 
 The 57 JUnit tests in `library/src/test` are the Swift library's XCTest suite, ported test for test and named after the Swift tests. They run on the JVM against a strict in-memory OpenID Provider and SSF transmitter (`StubOP.kt`), injected as the library's `HttpTransport`. The stub enforces public clients, PKCE, PAR and DPoP (proof signature, `htm`/`htu`/`ath`, key binding and nonces). The suite covers:
 
@@ -33,12 +27,6 @@ The 57 JUnit tests in `library/src/test` are the Swift library's XCTest suite, p
 
 The Android-only parts (`AndroidKeystoreKeyStore`, `KeystoreTokenStore`, `CustomTabsWebAuthenticator`) need a device and are exercised by the demo. The JVM tests need no Robolectric: `unitTests.isReturnDefaultValues` is on, and `OIDCLog` falls back to standard output where `android.util.Log` is a stub.
 
-The demo is built separately:
-
-```sh
-./gradlew :demo:assembleDebug
-```
-
 ### Live test against iya-sts
 
 ```sh
@@ -46,7 +34,7 @@ python3 scripts/live_iya_sts.py                                  # builds iya-st
 IYA_STS_IMAGE=iya-sts:local python3 scripts/live_iya_sts.py      # or starts an image already built
 ```
 
-[`scripts/live_iya_sts.py`](https://github.com/rcbj/android-oidc-caep-native-app/blob/main/scripts/live_iya_sts.py) is the port of the Swift library's driver. It needs Docker, the host's `python3` (standard library only), the Gradle toolchain above, and `oathtool` (`apt install oathtool`). It:
+[`scripts/live_iya_sts.py`](https://github.com/rcbj/android-oidc-caep-native-app/blob/main/scripts/live_iya_sts.py) is the port of the Swift library's driver. It needs Docker, the host's `python3` (standard library only), JDK 17 and the Android SDK on the host (the live test runs one Gradle test there), and `oathtool` (`apt install oathtool`). It:
 
 1. starts a fresh iya-sts in a container on port 18507 (memory mode, clustering off, no workers, and `oauth2.parRequestUriLifetimeS` 300, since a one-time code may wait out a 30-second step);
 2. writes an `oidc_configuration.json` from the demo's, with a loopback redirect on 18607 and iya-sts's root CA as the only trust anchor (fetched once from `GET /tls/server-certificate`; TLS verification is never turned off);

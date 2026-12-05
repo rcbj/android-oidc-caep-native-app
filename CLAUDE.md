@@ -17,7 +17,7 @@ minSdk 28, compileSdk 37.1 (Compose BOM 2026.11 requires 37.1), AGP 9.5 with its
 | `scripts/register-iya-sts-client.mjs` | Registers the demo's public client on iya-sts from `demo/src/main/assets/oidc_configuration.json`, grants the SSF roles, creates the test user. Needs `ADMIN_API_CLIENT_SECRET`. |
 | `scripts/live_iya_sts.py` | The live test's driver: a fresh iya-sts, the registration of a new MFA test user, and `LiveIyaSTSTests` with the Gradle wrapper. |
 | `scripts/setup-emulator.sh` | Starts the AVD headless (`-no-window -no-audio -gpu swiftshader`) when no device is connected, then `adb reverse` for iya-sts's port, iya-sts's root CA into the demo's assets (gitignored), Chrome's `--ignore-certificate-errors-spki-list` for that CA's keys only. |
-| `Dockerfile` | `docker build --target test .` runs the unit suite in a container. |
+| `Dockerfile` | `docker build --target test .` runs the unit suite and builds the debug demo. |
 | `Documentation` | `android-app-guide.md` (the Swift `native-app-guide.md`'s counterpart) and `reference.md`. Every API name in them is the Kotlin source's; change them with the API. |
 | `docs` | The GitHub Pages site (Jekyll, minima with a sidebar): `index.md`, `demo.md`, `development.md`, `android.md` (every difference from the Swift library). |
 | `library/Module.md` | The Dokka reference's landing page. `./gradlew :library:dokkaGeneratePublicationHtml` writes `library/build/dokka/html`. |
@@ -36,9 +36,10 @@ minSdk 28, compileSdk 37.1 (Compose BOM 2026.11 requires 37.1), AGP 9.5 with its
 ## Tests
 
 ```sh
-./gradlew :library:testDebugUnitTest
 docker build --target test .
 ```
+
+That stage runs `:library:testDebugUnitTest` and `:demo:assembleDebug`. Do not run Gradle on the host for the unit suite. The live driver below still runs one Gradle test on the host.
 
 ### Live test against iya-sts
 
