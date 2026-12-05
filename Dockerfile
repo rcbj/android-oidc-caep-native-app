@@ -4,6 +4,7 @@
 # The library's unit tests in a container, like the other rcbj client libraries:
 #   docker build --target test .
 # The image holds JDK 17 and the Android SDK packages the build needs (no emulator: the tests run on the JVM).
+# The test stage also builds the debug demo, so the runner needs no Android SDK.
 
 FROM eclipse-temurin:17-jdk-noble AS sdk
 ARG CMDLINE_TOOLS=commandlinetools-linux-15859902_latest.zip
@@ -26,4 +27,4 @@ COPY library/build.gradle.kts library/consumer-rules.pro library/
 COPY demo/build.gradle.kts demo/
 RUN ./gradlew --no-daemon -q help
 COPY . .
-RUN ./gradlew --no-daemon :library:testDebugUnitTest
+RUN ./gradlew --no-daemon :library:testDebugUnitTest :demo:assembleDebug
