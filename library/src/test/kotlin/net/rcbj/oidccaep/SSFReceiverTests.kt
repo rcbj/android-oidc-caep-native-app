@@ -6,7 +6,9 @@
 package net.rcbj.oidccaep
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -23,6 +25,16 @@ class SSFReceiverTests {
         val c = SSFReceiverConfiguration(transmitterIssuer = ISSUER, authorization = SSFAuthorization.oidc(client) { ts }, pollInterval = 3600.0,
             transport = op, onEventReceived = null)
         return SSFReceiver(configure(c)) to ts
+    }
+
+    /**
+     * start() begins polling at once, in the background; the next poll is pollInterval (an hour) away. Waits for that
+     * first poll to reach the stub and joins it (or, if it is over, polls once more with nothing queued), so that what
+     * the test queues afterwards is seen only by the test's own polls. Without this a test races the background poll.
+     */
+    private suspend fun awaitFirstPoll(receiver: SSFReceiver, op: StubOP) {
+        withTimeout(5000) { while (op.pollRequests == 0) delay(5) }
+        receiver.poll()
     }
 
     @Test fun testOneHandlerPerEventAndAcknowledgement() = runBlocking {
@@ -50,8 +62,9 @@ class SSFReceiverTests {
         receiver
             .onSessionRevoked { calls.incrementAndGet(); throw StubError("not now") }
             .onError { e, ctx -> errors.add("${ctx.phase.value}:${e.code ?: ""}") }
-        val jti = op.queueSET(CAEP.SESSION_REVOKED)
         receiver.start(catchUp = false)
+        awaitFirstPoll(receiver, op)
+        val jti = op.queueSET(CAEP.SESSION_REVOKED)
         receiver.poll()
         assertEquals(1, calls.get())
         assertTrue(jti !in op.acks)
@@ -171,7 +184,7 @@ class SSFReceiverTests {
         receiver.start()
         // start() schedules an immediate poll; let it finish, or the poll below would join it (polls never overlap)
         // and run against the stream it started with. The Swift test relies on actor ordering for this.
-        receiver.poll()
+        awaitFirstPoll(receiver, op)
         receiver.stream = jsonObjectOf("stream_id" to "s", "aud" to CLIENT_ID, "delivery" to mapOf("endpoint_url" to "https://evil.example/poll"))
         assertThrowsCode("untrusted_endpoint") { receiver.poll() }
         receiver.stop()
