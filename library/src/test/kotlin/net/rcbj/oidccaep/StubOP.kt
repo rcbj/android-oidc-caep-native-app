@@ -70,6 +70,8 @@ class StubOP : HttpTransport {
     val setErrs = LinkedHashMap<String, JsonElement>()
     val subjectsAdded = mutableListOf<JsonObject>()
     var streamDeletes = 0; private set
+    /** Poll requests received; a test waits on it for the poll start() begins in the background. */
+    @Volatile var pollRequests = 0; private set
 
     private val codes = HashMap<String, IssuedCode>()
     private val parRequestsByURI = HashMap<String, FormParameters>()
@@ -312,6 +314,7 @@ class StubOP : HttpTransport {
         }
         if (request.method == "POST" && path.startsWith("/ssf/poll/")) {
             authorizedGrant(request) ?: return oauthError("invalid_token", 401)
+            pollRequests += 1
             val ack = body["ack"].stringArrayValue ?: emptyList()
             acks.addAll(ack)
             val errs = body["setErrs"].objectValue ?: emptyJsonObject
