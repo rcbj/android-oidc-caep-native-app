@@ -174,7 +174,7 @@ val client = configuration.makeClient(dpopKeyStore = preferredDPoPKeyStore(conte
 - the metadata's `issuer` must be the one `MetadataURL` was built from (Discovery §4.3);
 - every endpoint must use `https`;
 - the provider must offer PKCE `S256` and accept public clients (`none`);
-- it must sign ID tokens with an algorithm the library verifies;
+- it must sign ID tokens with an algorithm the library verifies (see [Signature algorithms](reference.md#signature-algorithms));
 - PAR is used when the provider offers it (`PAR` `auto`).
 
 It also loads the DPoP key from the key store, or creates one there. **Pass `preferredDPoPKeyStore(context)`**: it returns an `AndroidKeystoreKeyStore`, which generates a P-256 key in the Android Keystore (StrongBox when the device has it, else the TEE) under the alias `<package>.oidc-dpop`. Without a key store, `makeClient()` uses a `MemoryKeyStore`: a new key every launch, which makes tokens cached across launches useless, because a DPoP-bound refresh token works only with the key it was bound to. Step 6 explains the stores.
@@ -525,7 +525,7 @@ Pass `onEventReceived = null` to turn it off. If it throws, `onError` gets the e
 
 Every event (a signed SET) is refused unless all of these hold:
 
-- **The signature** verifies against the transmitter's keys, uses an asymmetric algorithm, and has `typ: secevent+jwt`.
+- **The signature** verifies against the transmitter's keys, uses an asymmetric algorithm from [Signature algorithms](reference.md#signature-algorithms), and has `typ: secevent+jwt`.
 - **`iss`** is the transmitter.
 - **`aud`** is your stream's.
 - **`iat`** isn't in the future. There's no age limit by default, so events queued while nobody was polling are still acted on when the receiver catches up.

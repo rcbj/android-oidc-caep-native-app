@@ -63,24 +63,42 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 
 ## Signature algorithms
 
-`asymmetricJWSAlgorithms` (also `supportedIDTokenAlgorithms`) is the one allow-list for Security Event Tokens, ID tokens and signed UserInfo responses. The verifier takes the algorithm from this list and the key, never from the token alone (RFC 8725 §3.1), and the key must fit it: its `kty`, its `crv`, and for an AKP key its `alg`.
+`asymmetricJWSAlgorithms` (also exposed as `supportedIDTokenAlgorithms`) is the one allow-list for every signature the library verifies: ID Tokens, signed UserInfo responses and Security Event Tokens (`SSFReceiver`). All three go through the same verifier (`JWS.kt`, `PQSignatures.kt`), which takes the algorithm from this list and the key, never from the token alone (RFC 8725 §3.1). Asymmetric algorithms only: this is a public client and has no secret.
 
-| `alg` | Key | Verified with |
-|---|---|---|
-| `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` | `RSA`, 2048 bits or more | the platform's JCA |
-| `ES256` `ES384` `ES512` | `EC` `P-256` / `P-384` / `P-521` | the platform's JCA (`r || s` converted to DER) |
-| `ES256K` (RFC 8812) | `EC` `secp256k1` | BouncyCastle |
-| `EdDSA` (RFC 8037) | `OKP` `Ed25519` or `Ed448`: the key's `crv` decides, PureEdDSA (Ed448 with an empty context) | BouncyCastle |
-| `Ed25519` (RFC 9864) | `OKP` `Ed25519` only | BouncyCastle |
-| `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` (FIPS 204, RFC 9964) | `AKP` with that `alg`; pure ML-DSA, empty context | BouncyCastle |
-| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` (FIPS 205) | `AKP` with that `alg`; pure SLH-DSA, empty context | BouncyCastle |
-| `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` (draft-ietf-jose-pq-composite-sigs-07) and `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (-03) | `AKP` with that `alg`; both halves must verify. The ECDSA composites accept the -07 encoding (`0x04 || x || y` key, DER signature) and the -03 one (`x || y`, `r || s`) | BouncyCastle |
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
+| `PS256` | RSA-PSS, SHA-256 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length |
+| `PS384` | RSA-PSS, SHA-384 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length |
+| `PS512` | RSA-PSS, SHA-512 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length |
+| `ES256` | ECDSA P-256, SHA-256 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-256`; signature `r \|\| s` |
+| `ES384` | ECDSA P-384, SHA-384 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-384`; signature `r \|\| s` |
+| `ES512` | ECDSA P-521, SHA-512 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-521`; signature `r \|\| s` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `secp256k1`; signature `r \|\| s` |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | ID Tokens, signed UserInfo, SETs | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864) | ID Tokens, signed UserInfo, SETs | `OKP` key with `crv` `Ed25519` only |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | ID Tokens, signed UserInfo, SETs | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | ID Tokens, signed UserInfo, SETs | `AKP` key; -07 name |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 name (dropped in -07) |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 name (dropped in -07) |
 
-BouncyCastle is `org.bouncycastle:bcprov-jdk18on` (MIT-style Bouncy Castle licence), used through its lightweight API and never registered as a JCA provider, so it does not touch the platform's providers or Android's own repackaged copy (`com.android.org.bouncycastle`). Android's providers have no ML-DSA, SLH-DSA, Ed448 or secp256k1, and Ed25519 only on recent API levels; the library's minimum is API 28. `HS256`/`HS384`/`HS512` are not accepted: this is a public client and has no secret.
-
-For `at_hash`, the hash comes from an explicit table (`tokenHashAlgorithm`), the one iya-sts uses, since no standard names one for the newer algorithms: SHA-256 for the 256 algorithms, `ES256K`, `ML-DSA-44`, both SLH-DSA and `ML-DSA-44-ES256`/`ML-DSA-65-ES256`; SHA-384 for the 384 algorithms, `ML-DSA-65` and `ML-DSA-65-ES384`/`ML-DSA-87-ES384`; SHA-512 for the 512 algorithms, `EdDSA` (both curves), `Ed25519`, `ML-DSA-87` and the Ed25519 composites; SHAKE256 with 114 octets of output for `ML-DSA-87-Ed448`. It is never inferred from the digits in the name.
-
-The suite runs iya-sts's interop vectors (`library/src/test/resources/sig-interop-vectors`) through `SSFReceiver.validateSet`, valid and corrupted (signature, payload, wrong key, and each composite half on its own), and fails if a listed algorithm has none that verifies.
+- **Which algorithm is accepted where:** an ID Token must carry exactly `idTokenSignedResponseAlg` (default `RS256`), which must be in the table and in the provider's `id_token_signing_alg_values_supported`. `makeClient` with no `IDTokenSignedResponseAlg` in `oidc_configuration.json` picks `RS256` when the provider offers it, else the first offered algorithm in the table. A signed UserInfo response may use any algorithm in the table unless `userinfoSignedResponseAlg` pins one. A SET may use any algorithm in the table.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
+- **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm: its `kty`, an `EC` or `OKP` key's `crv`, an `AKP` key's `alg`; a key's own `alg`, `use` (`sig`) and `key_ops` (`verify`), when present, must agree. RSA keys under 2048 bits are refused. The JWKS is cached for 600 seconds and fetched again, at most once every 30 seconds, when no key fits.
+- **Refused:** `none`, `HS256`/`HS384`/`HS512` and every other name not in the table, and a header with `crit` or `b64`.
+- **`at_hash`:** the hash comes from an explicit table (`tokenHashAlgorithm`), the one iya-sts uses, never from the digits in the name: SHA-256 for `RS256` `PS256` `ES256` `ES256K` `ML-DSA-44` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` `ML-DSA-44-ES256` `ML-DSA-65-ES256`; SHA-384 for `RS384` `PS384` `ES384` `ML-DSA-65` `ML-DSA-65-ES384` `ML-DSA-87-ES384`; SHA-512 for `RS512` `PS512` `ES512` `EdDSA` (both curves) `Ed25519` `ML-DSA-87` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519`; SHAKE256 with 114 octets of output for `ML-DSA-87-Ed448`. `c_hash` is not checked: the library uses the authorization code flow, where the ID Token comes from the token endpoint.
+- **Runtime:** RSA (PKCS #1 v1.5 and PSS) and ECDSA on P-256/384/521 use the platform's JCA (Conscrypt; the `r || s` signature is converted to DER). `ES256K`, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and the composites use BouncyCastle `org.bouncycastle:bcprov-jdk18on` 1.87 (the MIT-style Bouncy Castle Licence) through its lightweight API, never registered as a JCA provider, so it does not touch the platform's providers or Android's own repackaged copy (`com.android.org.bouncycastle`). Android's providers have no ML-DSA, SLH-DSA, Ed448 or secp256k1, and Ed25519 only from API 33. Minimum Android API level 28 (minSdk 28).
+- **Interop:** `SignatureVectorTests` runs every JWS vector in `library/src/test/resources/sig-interop-vectors` (made by iya-sts's own signer) through `SSFReceiver.validateSet`: every valid one verifies and every corrupted one is refused (signature, payload, wrong key, and each composite half on its own). `testEveryAllowListedAlgorithmVerifiesAnIDTokenAndASET` signs an ID Token and a SET with every listed algorithm, and `testEveryAllowListedAlgorithmHasAPassingVector` fails if an algorithm in `asymmetricJWSAlgorithms` has no passing vector.
 
 ## Signing in
 
