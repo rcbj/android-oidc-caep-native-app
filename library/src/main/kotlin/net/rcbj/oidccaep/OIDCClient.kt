@@ -709,11 +709,36 @@ public class OIDCClient private constructor(
     }
 }
 
-/** at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6). */
+/**
+ * at_hash: left-most half of the hash of the ASCII value, base64url encoded (OIDC Core §3.1.3.6). The hash for each
+ * `alg` is an explicit table, never derived from the digits in the name: no standard names one for the post-quantum and
+ * composite algorithms, so this is the one iya-sts uses (sig-interop-vectors SPEC.md, addendum of 2026-12-12). EdDSA is
+ * SHA-512 on both curves.
+ */
 internal fun tokenHash(value: String, alg: String): String {
-    val bits = if (alg == "EdDSA" || alg == "Ed25519") "512" else alg.takeLast(3)
-    val digest = MessageDigest.getInstance(when (bits) { "384" -> "SHA-384"; "512" -> "SHA-512"; else -> "SHA-256" }).digest(value.encodeToByteArray())
+    val data = value.encodeToByteArray()
+    val digest = when (tokenHashAlgorithm(alg)) {
+        "SHAKE256-114" -> shake256(data, 114)
+        else -> MessageDigest.getInstance(tokenHashAlgorithm(alg)).digest(data)
+    }
     return Base64URL.encode(digest.copyOf(digest.size / 2))
+}
+
+/** The hash of [tokenHash] for [alg]: a JCA digest name, or `SHAKE256-114`. */
+internal fun tokenHashAlgorithm(alg: String): String = when (alg) {
+    "RS256", "PS256", "ES256", "HS256", "ES256K" -> "SHA-256"
+    "RS384", "PS384", "ES384", "HS384" -> "SHA-384"
+    "RS512", "PS512", "ES512", "HS512" -> "SHA-512"
+    "EdDSA", "Ed25519" -> "SHA-512"
+    "ML-DSA-44" -> "SHA-256"
+    "ML-DSA-65" -> "SHA-384"
+    "ML-DSA-87" -> "SHA-512"
+    "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s" -> "SHA-256"
+    "ML-DSA-44-ES256", "ML-DSA-65-ES256" -> "SHA-256"
+    "ML-DSA-65-ES384", "ML-DSA-87-ES384" -> "SHA-384"
+    "ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519" -> "SHA-512"
+    "ML-DSA-87-Ed448" -> "SHAKE256-114"
+    else -> "SHA-256"
 }
 
 // MARK: - PKCE

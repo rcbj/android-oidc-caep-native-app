@@ -43,6 +43,8 @@ dependencies {
     api(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.browser)
+    // ML-DSA, SLH-DSA, Ed25519/Ed448 and secp256k1 verification (lightweight API only, never a JCA provider).
+    implementation(libs.bouncycastle.bcprov)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
