@@ -34,7 +34,7 @@ This page lists every difference. A difference not listed here is a bug in one o
 | **Events** | `EventHub.stream()` → `AsyncStream` | `EventHub.flow()` → `Flow` |
 | **Logging** | standard output and error | Logcat, tag `OIDCCAEPClient` |
 | **Errors specific to storage** | `keychain_error`, `secure_enclave_unavailable` | `store_error`, `keystore_unavailable` |
-| **Signature verification** | CryptoKit / swift-crypto | The platform's JCA (Conscrypt); Ed25519 where the platform provides it |
+| **Signature verification** | CryptoKit / swift-crypto | The platform's JCA (Conscrypt) for RSA and ECDSA P-256/384/521; BouncyCastle's lightweight API (`bcprov-jdk18on`, never registered as a JCA provider) for EdDSA on Ed25519 and Ed448, ES256K, ML-DSA, SLH-DSA and the composite ML-DSA algorithms, which Android's providers lack on most API levels |
 | **Demo user interface** | SwiftUI (GTK 4 on Linux) | Jetpack Compose |
 | **Demo's TLS default** | Certificates verified (Linux: off) | Certificates verified against iya-sts's root only, written by `scripts/setup-emulator.sh` |
 | **Minimum OS** | macOS 13 (demo: 14) | Android 9, API 28 |

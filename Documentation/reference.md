@@ -41,7 +41,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 | **Authorization response hygiene** | Refuses tokens in the front channel (`access_token`, `id_token` and so on, including in the fragment) and repeated parameters. |
 | **PAR** (RFC 9126) | The authorization request is pushed to the OP, so only `client_id` and `request_uri` pass through the browser. Used automatically when advertised (`par = PARMode.AUTO`), and required when the OP sets `require_pushed_authorization_requests`. |
 | **DPoP** (RFC 9449) | Access and refresh tokens are bound to a key. `AndroidKeystoreKeyStore` generates it in the **Android Keystore**, in StrongBox when the device has it, else the TEE: the app can ask it to sign but nothing can read it out, so stolen tokens are useless on any other device. `preferredDPoPKeyStore(context)` returns one. The authorization code is bound too (`dpop_jkt`). Proofs are sent to the token endpoint, UserInfo, the SSF endpoints and your own APIs (`fetchResource`). Server nonces are handled (one retry on `use_dpop_nonce`). With DPoP on, a `Bearer` token response is refused (`requireDPoP`, default on), and a DPoP-bound grant is never refreshed into a Bearer one. |
-| **ID token validation** | Covers everything in OIDC Core §3.1.3.7: signature against the JWKS with the expected `alg` only, `iss`, `aud`, `azp`, `exp`, `iat` (no older than `maxIDTokenAge`), `nonce`, `at_hash`, `max_age`/`auth_time`, and the refresh rules in §12.2. It also refuses other JWT types presented as ID tokens (`typ` `at+jwt`, `logout+jwt` and so on), unknown `crit` headers, and an `acr` outside the requested `acr_values` (`enforceACR`). Signatures are verified with the platform's JCA: RSA (PKCS#1 v1.5 and PSS), ECDSA P-256/384/521, and Ed25519 where the platform provides it. |
+| **ID token validation** | Covers everything in OIDC Core §3.1.3.7: signature against the JWKS with the expected `alg` only, `iss`, `aud`, `azp`, `exp`, `iat` (no older than `maxIDTokenAge`), `nonce`, `at_hash`, `max_age`/`auth_time`, and the refresh rules in §12.2. It also refuses other JWT types presented as ID tokens (`typ` `at+jwt`, `logout+jwt` and so on), unknown `crit` headers, and an `acr` outside the requested `acr_values` (`enforceACR`). Signatures are verified with an asymmetric algorithm only (see [Signature algorithms](#signature-algorithms)). |
 | **TLS** | Every OP endpoint, every SSF transmitter URL (including the JWKS and the stream's poll endpoint), the registration endpoint and `registration_client_uri` must use `https`. Loopback `http` is allowed for local development. `TLSTrust` adds a private CA's root, or a whole chain, as trust anchors, with or without the system roots; the host name is still checked. |
 | **HTTP** | `OkHttpTransport` has no cookie jar and no cache, and never follows a redirect. |
 | **Audience-restricted tokens** | RFC 8707 resource indicators (`resource`) on the authorization, token and refresh requests. |
@@ -60,6 +60,27 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 - A `WebView` sign-in, on purpose.
 - A sign-in that survives the death of the app's process: transactions are in memory, so the redirect must come back to the process that started the sign-in.
 - A Maven publication (for now).
+
+## Signature algorithms
+
+`asymmetricJWSAlgorithms` (also `supportedIDTokenAlgorithms`) is the one allow-list for Security Event Tokens, ID tokens and signed UserInfo responses. The verifier takes the algorithm from this list and the key, never from the token alone (RFC 8725 §3.1), and the key must fit it: its `kty`, its `crv`, and for an AKP key its `alg`.
+
+| `alg` | Key | Verified with |
+|---|---|---|
+| `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` | `RSA`, 2048 bits or more | the platform's JCA |
+| `ES256` `ES384` `ES512` | `EC` `P-256` / `P-384` / `P-521` | the platform's JCA (`r || s` converted to DER) |
+| `ES256K` (RFC 8812) | `EC` `secp256k1` | BouncyCastle |
+| `EdDSA` (RFC 8037) | `OKP` `Ed25519` or `Ed448`: the key's `crv` decides, PureEdDSA (Ed448 with an empty context) | BouncyCastle |
+| `Ed25519` (RFC 9864) | `OKP` `Ed25519` only | BouncyCastle |
+| `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` (FIPS 204, RFC 9964) | `AKP` with that `alg`; pure ML-DSA, empty context | BouncyCastle |
+| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` (FIPS 205) | `AKP` with that `alg`; pure SLH-DSA, empty context | BouncyCastle |
+| `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` (draft-ietf-jose-pq-composite-sigs-07) and `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (-03) | `AKP` with that `alg`; both halves must verify. The ECDSA composites accept the -07 encoding (`0x04 || x || y` key, DER signature) and the -03 one (`x || y`, `r || s`) | BouncyCastle |
+
+BouncyCastle is `org.bouncycastle:bcprov-jdk18on` (MIT-style Bouncy Castle licence), used through its lightweight API and never registered as a JCA provider, so it does not touch the platform's providers or Android's own repackaged copy (`com.android.org.bouncycastle`). Android's providers have no ML-DSA, SLH-DSA, Ed448 or secp256k1, and Ed25519 only on recent API levels; the library's minimum is API 28. `HS256`/`HS384`/`HS512` are not accepted: this is a public client and has no secret.
+
+For `at_hash`, the hash comes from an explicit table (`tokenHashAlgorithm`), the one iya-sts uses, since no standard names one for the newer algorithms: SHA-256 for the 256 algorithms, `ES256K`, `ML-DSA-44`, both SLH-DSA and `ML-DSA-44-ES256`/`ML-DSA-65-ES256`; SHA-384 for the 384 algorithms, `ML-DSA-65` and `ML-DSA-65-ES384`/`ML-DSA-87-ES384`; SHA-512 for the 512 algorithms, `EdDSA` (both curves), `Ed25519`, `ML-DSA-87` and the Ed25519 composites; SHAKE256 with 114 octets of output for `ML-DSA-87-Ed448`. It is never inferred from the digits in the name.
+
+The suite runs iya-sts's interop vectors (`library/src/test/resources/sig-interop-vectors`) through `SSFReceiver.validateSet`, valid and corrupted (signature, payload, wrong key, and each composite half on its own), and fails if a listed algorithm has none that verifies.
 
 ## Signing in
 

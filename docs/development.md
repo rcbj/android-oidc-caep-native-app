@@ -14,7 +14,7 @@ docker build --target test .
 
 The `test` stage of the [`Dockerfile`](https://github.com/rcbj/android-oidc-caep-native-app/blob/main/Dockerfile) installs JDK 17, the Android command-line tools (pinned by SHA-256), platform `android-37.1` and build-tools 36, runs `:library:testDebugUnitTest`, and builds the debug demo (`:demo:assembleDebug`).
 
-The 57 JUnit tests in `library/src/test` are the Swift library's XCTest suite, ported test for test and named after the Swift tests. They run on the JVM against a strict in-memory OpenID Provider and SSF transmitter (`StubOP.kt`), injected as the library's `HttpTransport`. The stub enforces public clients, PKCE, PAR and DPoP (proof signature, `htm`/`htu`/`ath`, key binding and nonces). The suite covers:
+The 67 JUnit tests in `library/src/test` are the Swift library's XCTest suite, ported test for test and named after the Swift tests, plus `SignatureVectorTests`. They run on the JVM against a strict in-memory OpenID Provider and SSF transmitter (`StubOP.kt`), injected as the library's `HttpTransport`. The stub enforces public clients, PKCE, PAR and DPoP (proof signature, `htm`/`htu`/`ath`, key binding and nonces). The suite covers:
 
 - discovery from a metadata URL, the JSON configuration, and the setup checks (S256, public clients, TLS, redirect URIs);
 - state, the front channel, RFC 9207, OAuth errors and reserved parameters;
@@ -23,6 +23,7 @@ The 57 JUnit tests in `library/src/test` are the Swift library's XCTest suite, p
 - the token cache: merged refreshes, background refresh, `invalid_grant`, revocation on delete;
 - several accounts: sign-in, switching, `resume`, sign-out, `end`, subject matching, restoring from a persistent store, `too_many_accounts`;
 - the SSF receiver: one handler per event, acknowledgement, redelivery after a throwing handler, invalid and replayed SETs, verification, subjects, and the poll endpoint's origin;
+- signature algorithms (`SignatureVectorTests`): every JWS interop vector iya-sts signed (`src/test/resources/sig-interop-vectors`, 146 files: RSA, ECDSA, ES256K, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA, composite ML-DSA in both encodings, and HS*, which a public client refuses) through `SSFReceiver.validateSet`, valid and corrupted; a sign-in and a SET with the suite's own key for every allow-listed algorithm; and a check that every algorithm in `asymmetricJWSAlgorithms` has a valid vector that verifies;
 - TLS trust against a real TLS server (a private root accepted, refused without it, another root refused), and the loopback authenticator.
 
 The Android-only parts (`AndroidKeystoreKeyStore`, `KeystoreTokenStore`, `CustomTabsWebAuthenticator`) need a device and are exercised by the demo. The JVM tests need no Robolectric: `unitTests.isReturnDefaultValues` is on, and `OIDCLog` falls back to standard output where `android.util.Log` is a stub.

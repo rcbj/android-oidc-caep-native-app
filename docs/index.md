@@ -6,7 +6,7 @@ title: android-oidc-caep-native-app
 
 An OpenID Connect client library for **native Android apps**, written in Kotlin. It runs in the app as a **public client**, with no client secret. It is the Android counterpart of the Swift library [swift-oidc-caep-native-app](https://rcbj.github.io/swift-oidc-caep-native-app/) (macOS), itself the native port of the JavaScript library [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/). It covers:
 
-- **Signing in:** Authorization Code with PKCE, PAR, DPoP-bound tokens, RFC 9207 mix-up defence, and full ID token validation. The sign-in page opens in the system browser through a Custom Tab (RFC 8252), never in a `WebView`.
+- **Signing in:** Authorization Code with PKCE, PAR, DPoP-bound tokens, RFC 9207 mix-up defence, and full ID token validation, with every algorithm iya-sts signs with: RSA, ECDSA (P-256/384/521, secp256k1), EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and composite ML-DSA. The sign-in page opens in the system browser through a Custom Tab (RFC 8252), never in a `WebView`.
 - **Tokens:** cached encrypted at rest (AES-256-GCM under an Android Keystore key) and refreshed before they expire.
 - **DPoP keys:** generated in the Android Keystore, in StrongBox when the device has it, else the TEE, so the private key can never be read out.
 - **Several accounts:** several people signed in to one app, with one active account.
