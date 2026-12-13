@@ -23,6 +23,8 @@ An OpenID Connect client library for **native Android apps**, written in Kotlin,
 
 ## Signature algorithms
 
+### Verified
+
 `asymmetricJWSAlgorithms` (also exposed as `supportedIDTokenAlgorithms`) is the one allow-list for every signature the library verifies: ID Tokens, signed UserInfo responses and Security Event Tokens (`SSFReceiver`). All three go through the same verifier (`JWS.kt`, `PQSignatures.kt`), which takes the algorithm from this list and the key, never from the token alone (RFC 8725 §3.1). Asymmetric algorithms only: this is a public client and has no secret.
 
 | Algorithm | Kind | Verified on | Notes |
@@ -59,6 +61,26 @@ An OpenID Connect client library for **native Android apps**, written in Kotlin,
 - **`at_hash`:** the hash comes from an explicit table (`tokenHashAlgorithm`), the one iya-sts uses, never from the digits in the name: SHA-256 for `RS256` `PS256` `ES256` `ES256K` `ML-DSA-44` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` `ML-DSA-44-ES256` `ML-DSA-65-ES256`; SHA-384 for `RS384` `PS384` `ES384` `ML-DSA-65` `ML-DSA-65-ES384` `ML-DSA-87-ES384`; SHA-512 for `RS512` `PS512` `ES512` `EdDSA` (both curves) `Ed25519` `ML-DSA-87` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519`; SHAKE256 with 114 octets of output for `ML-DSA-87-Ed448`. `c_hash` is not checked: the library uses the authorization code flow, where the ID Token comes from the token endpoint.
 - **Runtime:** RSA (PKCS #1 v1.5 and PSS) and ECDSA on P-256/384/521 use the platform's JCA (Conscrypt; the `r || s` signature is converted to DER). `ES256K`, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and the composites use BouncyCastle `org.bouncycastle:bcprov-jdk18on` 1.87 (the MIT-style Bouncy Castle Licence) through its lightweight API, never registered as a JCA provider, so it does not touch the platform's providers or Android's own repackaged copy (`com.android.org.bouncycastle`). Android's providers have no ML-DSA, SLH-DSA, Ed448 or secp256k1, and Ed25519 only from API 33. Minimum Android API level 28 (minSdk 28).
 - **Interop:** `SignatureVectorTests` runs every JWS vector in `library/src/test/resources/sig-interop-vectors` (made by iya-sts's own signer) through `SSFReceiver.validateSet`: every valid one verifies and every corrupted one is refused (signature, payload, wrong key, and each composite half on its own). `testEveryAllowListedAlgorithmVerifiesAnIDTokenAndASET` signs an ID Token and a SET with every listed algorithm, and `testEveryAllowListedAlgorithmHasAPassingVector` fails if an algorithm in `asymmetricJWSAlgorithms` has no passing vector.
+
+### Signed by the library
+
+This is a public client (`token_endpoint_auth_method` `none`), so it has no client secret and makes no `private_key_jwt` assertion, and it signs no request object: with PAR the authorization parameters are pushed as a plain form (RFC 9126). The only thing it signs is the DPoP proof, through `signJWS` (`JWS.kt`).
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| DPoP proofs (RFC 9449) on the PAR and token endpoints, UserInfo, the SSF endpoints and `fetchResource` (`DPoPKey.proof`, `DPoP.kt`) | `ES256`, `ES384`, `ES512` (`dpopAlgorithms`); ECDSA, signature `r \|\| s` | `ES256` (the first algorithm the key store creates that the provider lists in `dpop_signing_alg_values_supported`) | `AndroidKeystoreKeyStore` / `preferredDPoPKeyStore(context)`: **EC P-256 only (`ES256`)**, generated in the Android Keystore with `PURPOSE_SIGN` and `DIGEST_SHA256`, in StrongBox when the device has it (`FEATURE_STRONGBOX_KEYSTORE`), else the TEE; never extractable, and asking it for `ES384` or `ES512` fails (`usage`). `MemoryKeyStore` (the default when `makeClient` is given no store): a software key on P-256, P-384 or P-521 (`SoftwareECSigner`, the platform's JCA), new every launch. RSA, EdDSA and post-quantum keys are not offered | `DPoP` in `oidc_configuration.json` (default `true`), `makeClient(dpopKeyStore)`, or `OIDCClientOptions.dpop = DPoPOptions(keyStore, alg, key)`: `alg` overrides the choice, `key` uses a `DPoPKey` as is. When the provider lists none, the store's first algorithm (`ES256`) is used; none in common fails with `dpop_not_supported`. Header `typ` `dpop+jwt`, `alg`, `jwk`; claims `htm`, `htu`, `jti`, `iat`, `nonce` when the server gave one, `ath` on resource requests |
+
+## Encryption algorithms
+
+The library performs no protocol encryption or decryption: an ID Token, signed UserInfo response or Security Event Token must be a three-part JWS, so a JWE is refused, and Dynamic Client Registration adds no `*_encrypted_response_*` metadata (an encrypted ID Token or UserInfo response would be refused). TLS is the platform's (OkHttp over Conscrypt).
+
+It encrypts only its own token cache at rest:
+
+| What | Key management | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| Each cached value (tokens, and `AccountManager`'s account list) in `KeystoreTokenStore` (`AndroidKeystore.kt`) | A 256-bit AES key generated in the Android Keystore (`<package>.oidc-tokens-key`, `PURPOSE_ENCRYPT \| PURPOSE_DECRYPT`, `BLOCK_MODE_GCM`, no padding), never extractable | `AES/GCM/NoPadding`: a 12-byte IV the Keystore chooses, a 128-bit tag, the item's name as associated data; stored as base64url(IV \|\| ciphertext \|\| tag) in the app's private `SharedPreferences` (`<package>.oidc-tokens`) | A value that fails to decrypt is ignored (logged), not returned | `KeystoreTokenStore(context, fileName, keyAlias)`. The default `MemoryTokenStore` keeps values in memory unencrypted |
+
+**Other cryptography:** PKCE `S256` (RFC 7636; an OP that lists `code_challenge_methods_supported` without `S256` is refused); `state`, `nonce` and the PKCE verifier are 32 bytes from `SecureRandom` (`randomToken`), and `state` is compared in constant time (`timingSafeEqual`); DPoP `ath` (SHA-256 of the access token) and `dpop_jkt` (RFC 7638 SHA-256 thumbprint of the DPoP key, `jwkThumbprint`); `at_hash` as in the table above.
 
 ## Use
 
