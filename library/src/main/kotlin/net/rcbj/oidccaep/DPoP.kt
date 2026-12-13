@@ -10,16 +10,26 @@ import java.net.URI
 import java.time.Instant
 import java.util.UUID
 
-/** DPoP proof algorithms this library can create, in preference order. */
-public val dpopAlgorithms: List<String> = listOf("ES256", "ES384", "ES512")
+/**
+ * DPoP proof algorithms this library can create, in preference order: every algorithm iya-sts accepts for a DPoP proof
+ * ([signingAlgorithms]). `EdDSA` is Ed25519: iya-sts refuses an Ed448 DPoP key (rcbj/iya-sts#2708), so [DPoPKey]
+ * refuses one too.
+ */
+public val dpopAlgorithms: List<String> = signingAlgorithms
+
+/** The iya-sts issue that keeps Ed448 out of DPoP. */
+internal const val DPOP_ED448_ISSUE: String = "rcbj/iya-sts#2708"
 
 /**
  * Where a DPoP key pair is kept between launches.
  *
- * - [MemoryKeyStore]: a software key in memory (a new key every launch).
- * - [AndroidKeystoreKeyStore]: a P-256 key generated in the Android Keystore (StrongBox or the TEE). Its private
- *   key can never be read out, by this app or anything else, so a stolen access or refresh token is useless
- *   elsewhere: the counterpart of the Secure Enclave on Apple platforms.
+ * - [MemoryKeyStore]: a software key in memory (a new key every launch), any of [dpopAlgorithms].
+ * - [AndroidKeystoreKeyStore]: a P-256, P-384 or P-521 key generated in the Android Keystore (StrongBox or the TEE).
+ *   Its private key can never be read out, by this app or anything else, so a stolen access or refresh token is
+ *   useless elsewhere: the counterpart of the Secure Enclave on Apple platforms.
+ * - [SoftwareKeyStore]: a software key kept in a [TokenStore], any of [dpopAlgorithms]. With a [KeystoreTokenStore]
+ *   ([postQuantumDPoPKeyStore]) the private key is encrypted at rest under an Android Keystore AES key. This is how a
+ *   post-quantum DPoP key survives a relaunch: the Android Keystore cannot hold ML-DSA, SLH-DSA or composite keys.
  */
 public interface DPoPKeyStore {
     /** The key kept for [alg], if any. */
@@ -34,13 +44,54 @@ public interface DPoPKeyStore {
     public val isExtractable: Boolean
 }
 
-/** A software key in memory: a new one after every launch. */
+/** A software key in memory: a new one after every launch. Any of [dpopAlgorithms]. */
 public class MemoryKeyStore : DPoPKeyStore {
     private val mutex = Mutex()
     private var signer: JWSSigner? = null
     override suspend fun load(alg: String): JWSSigner? = mutex.withLock { signer?.takeIf { it.alg == alg } }
-    override suspend fun create(alg: String): JWSSigner = mutex.withLock { SoftwareECSigner.generate(alg).also { signer = it } }
+    override suspend fun create(alg: String): JWSSigner = mutex.withLock {
+        if (alg !in dpopAlgorithms) throw OIDCError.usage("Unsupported DPoP algorithm $alg")
+        SoftwareSigner.generate(alg).also { signer = it }
+    }
     override suspend fun delete(): Unit = mutex.withLock { signer = null }
+    override val supportedAlgorithms: List<String> get() = dpopAlgorithms
+    override val isExtractable: Boolean get() = true
+}
+
+/**
+ * A software DPoP key kept, as a private JWK, in a [TokenStore] under [name], so it survives a relaunch. Any of
+ * [dpopAlgorithms], post-quantum included.
+ *
+ * The key is only as safe as [store]: with a [KeystoreTokenStore] it is encrypted at rest (AES-256-GCM) under a key
+ * the Android Keystore holds and never releases, so a copy of the app's files is useless elsewhere. Unlike an
+ * [AndroidKeystoreKeyStore] key, though, the private key is decrypted into the app's memory to sign, so code running
+ * as the app can read it out. That is the price of a post-quantum DPoP key on Android today: the Keystore cannot hold
+ * ML-DSA, SLH-DSA or composite keys. [postQuantumDPoPKeyStore] makes the usual arrangement.
+ */
+public class SoftwareKeyStore(
+    private val store: TokenStore,
+    /** The item name the key is kept under. */
+    public val name: String = "oidc-caep-dpop-key",
+) : DPoPKeyStore {
+    private val mutex = Mutex()
+
+    override suspend fun load(alg: String): JWSSigner? = mutex.withLock {
+        val jwk = store.getJSON(name) ?: return@withLock null
+        val signer = try { SoftwareSigner.fromJWK(jwk) } catch (e: OIDCError) {
+            OIDCLog.log(OIDCLog.Level.WARNING, "SoftwareKeyStore: the key kept as $name is unusable (${e.message}); it is ignored")
+            return@withLock null
+        }
+        signer.takeIf { it.alg == alg }
+    }
+
+    override suspend fun create(alg: String): JWSSigner = mutex.withLock {
+        if (alg !in dpopAlgorithms) throw OIDCError.usage("Unsupported DPoP algorithm $alg")
+        val signer = SoftwareSigner.generate(alg)
+        store.set(name, signer.privateJWK.with("alg", alg).jsonBytes())
+        signer
+    }
+
+    override suspend fun delete(): Unit = mutex.withLock { store.delete(name) }
     override val supportedAlgorithms: List<String> get() = dpopAlgorithms
     override val isExtractable: Boolean get() = true
 }
@@ -51,6 +102,15 @@ public class MemoryKeyStore : DPoPKeyStore {
  * Keep the same key for the lifetime of the tokens it binds: a refresh token bound to a key is useless with any other.
  */
 public class DPoPKey(public val signer: JWSSigner) {
+    init {
+        // iya-sts ties EdDSA to Ed25519 for the DPoP key and refuses an Ed448 one; sign DPoP with Ed25519.
+        if (signer.publicJWK.string("crv") == "Ed448") {
+            throw OIDCError(OIDCError.Kind.GENERAL, "An Ed448 key cannot sign DPoP proofs: iya-sts refuses them until $DPOP_ED448_ISSUE is fixed; use Ed25519",
+                code = "dpop_not_supported")
+        }
+        if (signer.alg !in dpopAlgorithms) throw OIDCError(OIDCError.Kind.GENERAL, "Unsupported DPoP algorithm ${signer.alg}", code = "dpop_not_supported")
+    }
+
     public val alg: String get() = signer.alg
     public val publicJWK: JsonObject get() = signer.publicJWK
     /** RFC 7638 SHA-256 thumbprint of the public key (the `jkt`). */

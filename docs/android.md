@@ -79,7 +79,7 @@ The rule is the same on both platforms: **tokens in the platform's secure storag
 
 `KeystoreTokenStore` keeps the ciphertext in the app's private `SharedPreferences` (`<package>.oidc-tokens`) and the AES key in the Keystore (`<package>.oidc-tokens-key`). Exclude the file from backups: the key is never backed up, so restored ciphertext cannot be decrypted. `AndroidKeystoreKeyStore` keeps the P-256 key under `<package>.oidc-dpop`. Both report where their key lives with `securityLevel()`.
 
-There is no counterpart of `KeychainKeyStore` (a software DPoP key persisted in the Keychain): on Android the Keystore is always available, so a hardware-backed key is always possible. `MemoryKeyStore` still creates ES256, ES384 and ES512 software keys for tests.
+`AndroidKeystoreKeyStore` makes ES256 (StrongBox first), ES384 and ES512 keys. The Keystore cannot hold a post-quantum key, so a post-quantum DPoP key is a software key: `SoftwareKeyStore`, the counterpart of `KeychainKeyStore`, keeps it as a private JWK in any `TokenStore`, and `postQuantumDPoPKeyStore(context)` puts it in a `KeystoreTokenStore`, encrypted at rest under a Keystore AES key. The private key is decrypted into memory to sign, so it is weaker than a Keystore key against code running as the app; a copy of the app's files is useless without the Keystore. `MemoryKeyStore` creates a software key for any DPoP algorithm, new every launch.
 
 ## TLS trust
 

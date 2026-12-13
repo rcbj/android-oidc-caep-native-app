@@ -50,6 +50,8 @@ internal sealed class JOSEError(message: String) : Exception(message) {
     class NotSupported(m: String) : JOSEError(m)
     class AlgNotAllowed(m: String) : JOSEError(m)
     class SignatureFailed : JOSEError("signature verification failed")
+    /** Every cryptographic failure of a JWE decryption, whatever its cause: one error, so none can be told apart. */
+    class DecryptionFailed : JOSEError("decryption operation failed")
     class ClaimFailed(val claim: String, m: String) : JOSEError(m)
     class Expired(val claim: String, m: String) : JOSEError(m)
     /** May pass after the JWKS is fetched again. */
