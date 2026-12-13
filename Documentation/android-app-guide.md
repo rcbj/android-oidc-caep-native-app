@@ -202,14 +202,40 @@ Create the client and the account manager once, in a `ViewModel` or your applica
 | What | Default | Recommended on Android |
 |---|---|---|
 | Tokens, and `AccountManager`'s account list | `MemoryTokenStore` | `KeystoreTokenStore(context)`: encrypted at rest, kept across launches |
-| The DPoP key | `MemoryKeyStore` (when `makeClient` is given none) | `preferredDPoPKeyStore(context)`: an `AndroidKeystoreKeyStore`, never extractable |
+| The DPoP key | `MemoryKeyStore` (when `makeClient` is given none) | `preferredDPoPKeyStore(context)`: an `AndroidKeystoreKeyStore`, never extractable. For a post-quantum DPoP key, `postQuantumDPoPKeyStore(context)` (see below) |
+| JWE decryption keys (encrypted ID Tokens and UserInfo) | none | `JWEDecryptionKey.loadOrCreate(KeystoreTokenStore(context, …), alg)` (see [Encrypted ID Tokens and UserInfo](#encrypted-id-tokens-and-userinfo)) |
 | A sign-in in progress (state, nonce, PKCE verifier) | `MemoryTransactionStore` | memory; the redirect comes back to the process that started the sign-in |
 
 Both Android stores need a `Context`, so the library cannot choose them for you: pass them. Memory is the safe default for code that has none (the JVM unit tests).
 
 **Tokens.** `KeystoreTokenStore` encrypts every value with AES-256-GCM under a key held in the Android Keystore (alias `<package>.oidc-tokens-key`; the key never leaves it), with the item's name as associated data, and keeps the ciphertext in the app's private `SharedPreferences` file `<package>.oidc-tokens`. A relaunch keeps every signed-in account. A value that cannot be decrypted (the key was deleted, the file restored from elsewhere) is ignored with a warning, and the account shows as `TOKENS_MISSING`.
 
-**The DPoP key.** `AndroidKeystoreKeyStore` generates an ES256 key with purpose SIGN. The private key can be used to sign but never read out, not by the app and not by malware running as the app, so stolen access or refresh tokens are useless on any other device. It asks for StrongBox (a separate secure element) first, when the device has `FEATURE_STRONGBOX_KEYSTORE`, and falls back to the TEE. An emulator has neither, and reports `SOFTWARE`.
+**The DPoP key.** `AndroidKeystoreKeyStore` generates an ES256 key with purpose SIGN. The private key can be used to sign but never read out, not by the app and not by malware running as the app, so stolen access or refresh tokens are useless on any other device. It asks for StrongBox (a separate secure element) first, when the device has `FEATURE_STRONGBOX_KEYSTORE`, and falls back to the TEE. An emulator has neither, and reports `SOFTWARE`. It also makes ES384 (P-384) and ES512 (P-521) keys, in the TEE (StrongBox holds P-256 only).
+
+**A post-quantum DPoP key.** The Android Keystore cannot hold an ML-DSA, SLH-DSA or composite key (nor EdDSA or secp256k1). `postQuantumDPoPKeyStore(context)` keeps such a key in software instead: a `SoftwareKeyStore` whose private JWK is stored in a `KeystoreTokenStore` of its own, so it is encrypted at rest under an AES key the Keystore holds and a copy of the app's files is useless elsewhere. The trade-off: to sign, the private key is decrypted into the app's memory, so code running as the app could read it out, which a Keystore key never allows. Choose it when the provider and your threat model call for a post-quantum proof:
+
+```kotlin
+val client = configuration.makeClient(dpopKeyStore = postQuantumDPoPKeyStore(context))
+// or pin the algorithm (it must be in the provider's dpop_signing_alg_values_supported):
+val options = configuration.clientOptions(postQuantumDPoPKeyStore(context))
+    .let { it.copy(dpop = DPoPOptions(it.dpop!!.keyStore, alg = "ML-DSA-65")) }
+```
+
+Ed448 is refused for DPoP: iya-sts refuses an Ed448 DPoP key until [rcbj/iya-sts#2708](https://github.com/rcbj/iya-sts/issues/2708) is fixed, so `EdDSA` DPoP keys are Ed25519.
+
+### Encrypted ID Tokens and UserInfo
+
+The provider can encrypt the ID Token and the UserInfo response to the app (OpenID Connect Core section 10.2): RSA-OAEP-256, ECDH-ES, ML-KEM, or HPKE (X-Wing included). Make a key per algorithm, keep it encrypted under a Keystore key, register its public half, and tell the client:
+
+```kotlin
+val keyStore = KeystoreTokenStore(context, fileName = "${context.packageName}.oidc-jwe-keys", keyAlias = "${context.packageName}.oidc-jwe-wrap")
+val key = JWEDecryptionKey.loadOrCreate(keyStore, "HPKE-10")   // X-Wing
+val encryption = JWEDecryptionOptions(listOf(key), idTokenEncryptedResponseAlg = "HPKE-10", userinfoEncryptedResponseAlg = "HPKE-10")
+val options = configuration.clientOptions(preferredDPoPKeyStore(context)).copy(encryption = encryption)
+println(encryption.registrationMetadata())   // jwks + id_token_encrypted_response_alg + userinfo_encrypted_response_alg
+```
+
+Register those members with the client at the provider (or pass the options to `OIDCClient.register`, which sends them). On iya-sts, ML-KEM and HPKE are offered and accepted at registration only while the realm's `keys.offerKemEncryption` is on (default off); RSA-OAEP-256 and ECDH-ES need nothing. iya-sts encrypts to the first registered key that fits the alg, so register one key per alg. Once encryption is registered, an unencrypted ID Token or UserInfo response is refused, and the decrypted content must be a signed JWT, verified as usual. The [reference](reference.md#encryption-algorithms) lists every alg and enc.
 
 **Names.** The defaults are derived from the app's package name, so two apps never share items. To choose them yourself:
 
@@ -657,7 +683,8 @@ Narrow the `path` to the token file (`<package>.oidc-tokens.xml`) if the app has
 | `web_authentication_failed` | No browser is installed, or the tab could not start. |
 | `invalid_request_uri` / "The request_uri has expired" in the browser | The sign-in took longer than the provider's PAR lifetime. Raise it at the provider (iya-sts: `oauth2.parRequestUriLifetimeS`), or set `PAR` to `never` if the provider allows it. |
 | `public_client_not_supported` / `pkce_not_supported` | The provider's metadata doesn't list `none` in `token_endpoint_auth_methods_supported`, or `S256` in `code_challenge_methods_supported`. |
-| `dpop_not_supported` | The provider accepts no DPoP algorithm the key store creates. `AndroidKeystoreKeyStore` creates ES256 only; `MemoryKeyStore` creates ES256, ES384 and ES512. |
+| `dpop_not_supported` | The provider accepts no DPoP algorithm the key store creates, or not the one `DPoPOptions.alg` names (it must be in `dpop_signing_alg_values_supported`), or the key is Ed448 (refused until rcbj/iya-sts#2708). `AndroidKeystoreKeyStore` creates ES256, ES384 and ES512; `MemoryKeyStore` and `SoftwareKeyStore` create every algorithm in `dpopAlgorithms`. |
+| `encryption_not_supported` | The provider's `id_token_encryption_alg_values_supported` / `userinfo_encryption_*` lists do not name the alg or enc in `JWEDecryptionOptions`. On iya-sts, ML-KEM and HPKE need the realm's `keys.offerKemEncryption`. |
 | Every account is signed out after a relaunch | `makeClient` was given no key store, so the DPoP key was in memory and the cached tokens can't be refreshed; or the token store is `MemoryTokenStore`. |
 | `keystore_unavailable` | The Keystore could not create the DPoP key (rare; seen on some emulator images and devices with a broken Keystore). |
 | `state_mismatch` or `transaction_expired` | The sign-in was started in a process that has since died, or took longer than 10 minutes. Start again. |

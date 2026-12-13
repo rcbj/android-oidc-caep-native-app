@@ -55,6 +55,10 @@ class StubOP : HttpTransport {
     @Volatile var mutateIDToken: ((MutableMap<String, JsonElement>) -> Unit)? = null
     @Volatile var refreshIDToken = true
     @Volatile var userinfoSub: String? = null
+    /** Encrypts each issued ID token (the signed JWS goes in, a JWE comes out). */
+    @Volatile var encryptIDToken: ((String) -> String)? = null
+    /** Answers UserInfo with a signed JWT (application/jwt), passed through this when set (to encrypt it). */
+    @Volatile var userinfoJWT: ((String) -> String)? = null
     /** Milliseconds the token endpoint waits before answering. */
     @Volatile var tokenDelay: Long = 0
     /** Like iya-sts's ssf.maxStreams: a create past it is refused with 403 access_denied. */
@@ -261,7 +265,12 @@ class StubOP : HttpTransport {
             }
             "GET" to "/userinfo" -> {
                 val (_, grant) = authorizedGrant(request) ?: return HttpResponse(url, 401, mapOf("www-authenticate" to "DPoP error=\"invalid_token\""))
-                return json(jsonObjectOf("sub" to (userinfoSub ?: grant.sub), "email" to email, "name" to "Alice Example"))
+                val claims = jsonObjectOf("sub" to (userinfoSub ?: grant.sub), "email" to email, "name" to "Alice Example")
+                userinfoJWT?.let { wrap ->
+                    val signed = signIDToken(claims.with("iss", ISSUER).with("aud", CLIENT_ID))
+                    return HttpResponse(url, 200, mapOf("content-type" to "application/jwt"), wrap(signed).encodeToByteArray())
+                }
+                return json(claims)
             }
             "POST" to "/revoke" -> {
                 form.get("token")?.let { t ->
@@ -346,7 +355,8 @@ class StubOP : HttpTransport {
                 "preferred_username" to "alice", "at_hash" to tokenHash(access, idTokenAlg)))
             if (nonce != null) claims["nonce"] = jsonOf(nonce)
             mutateIDToken?.invoke(claims)
-            out = out.with("id_token", signIDToken(JsonObject(claims)))
+            val signed = signIDToken(JsonObject(claims))
+            out = out.with("id_token", encryptIDToken?.invoke(signed) ?: signed)
         }
         return out
     }

@@ -60,20 +60,39 @@ private fun securityLevelOf(key: java.security.Key): KeySecurityLevel = try {
 
 private fun androidKeyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
+/** The Keystore curve, its field size and digest for each ECDSA DPoP algorithm the Keystore can hold. */
+private val keystoreCurves = mapOf(
+    "ES256" to Triple("secp256r1", 32, KeyProperties.DIGEST_SHA256),
+    "ES384" to Triple("secp384r1", 48, KeyProperties.DIGEST_SHA384),
+    "ES512" to Triple("secp521r1", 66, KeyProperties.DIGEST_SHA512),
+)
+
+/** The DPoP algorithm of a Keystore EC public key, by its curve's field size (the Keystore holds only the NIST curves). */
+private fun keystoreAlgOf(pub: ECPublicKey): String? = when (pub.params.curve.field.fieldSize) {
+    256 -> "ES256"
+    384 -> "ES384"
+    521 -> "ES512"
+    else -> null
+}
+
 /**
- * A DPoP key generated in the Android Keystore (ES256 only), in StrongBox when the device has one, else in the TEE.
+ * A DPoP key generated in the Android Keystore: ES256 (P-256), ES384 (P-384) or ES512 (P-521). A P-256 key goes in
+ * StrongBox when the device has one (StrongBox holds P-256 only), else in the TEE; P-384 and P-521 keys go in the TEE.
  * The private key never leaves the secure hardware: the app can ask it to sign, but nothing (not the app, not malware
  * running as the app) can read it out, so stolen access and refresh tokens are useless on any other device. This is
  * the Android counterpart of the Secure Enclave on Apple platforms.
+ *
+ * The Keystore holds no post-quantum, EdDSA or secp256k1 key: for those, use a [SoftwareKeyStore]
+ * ([postQuantumDPoPKeyStore]).
  */
 public class AndroidKeystoreKeyStore(
     /** The Keystore alias of the key. */
     public val alias: String = "oidc-caep-dpop",
-    /** Try StrongBox first (when the device has it). */
+    /** Try StrongBox first (when the device has it; P-256 only). */
     public val preferStrongBox: Boolean = true,
     private val context: Context? = null,
 ) : DPoPKeyStore {
-    override val supportedAlgorithms: List<String> get() = listOf("ES256")
+    override val supportedAlgorithms: List<String> get() = listOf("ES256", "ES384", "ES512")
     override val isExtractable: Boolean get() = false
 
     /** Where the key currently held lives, or null when there is none. */
@@ -82,22 +101,24 @@ public class AndroidKeystoreKeyStore(
     }
 
     override suspend fun load(alg: String): JWSSigner? = withContext(Dispatchers.IO) {
-        if (alg != "ES256") return@withContext null
+        if (alg !in keystoreCurves) return@withContext null
         val ks = androidKeyStore()
         val key = ks.getKey(alias, null) as? PrivateKey ?: return@withContext null
         val pub = ks.getCertificate(alias)?.publicKey as? ECPublicKey ?: return@withContext null
-        KeystoreSigner(key, pub)
+        if (keystoreAlgOf(pub) != alg) return@withContext null
+        KeystoreSigner(alg, key, pub)
     }
 
     override suspend fun create(alg: String): JWSSigner = withContext(Dispatchers.IO) {
-        if (alg != "ES256") throw OIDCError.usage("The Android Keystore key store holds P-256 keys only (ES256), not $alg")
+        val (curve, _, digest) = keystoreCurves[alg]
+            ?: throw OIDCError.usage("The Android Keystore key store holds P-256, P-384 and P-521 keys (ES256, ES384, ES512), not $alg; use a SoftwareKeyStore")
         fun spec(strongBox: Boolean) = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setAlgorithmParameterSpec(ECGenParameterSpec(curve))
+            .setDigests(digest)
             .apply { if (strongBox) setIsStrongBoxBacked(true) }
             .build()
         val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
-        val hasStrongBox = context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) ?: true
+        val hasStrongBox = alg == "ES256" && (context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) ?: true)
         val pair = try {
             if (preferStrongBox && hasStrongBox) {
                 try {
@@ -114,7 +135,7 @@ public class AndroidKeystoreKeyStore(
         } catch (e: Exception) {
             throw OIDCError(OIDCError.Kind.GENERAL, "The Android Keystore could not create a key: ${e.message}", code = "keystore_unavailable", cause = e)
         }
-        KeystoreSigner(pair.private, pair.public as ECPublicKey)
+        KeystoreSigner(alg, pair.private, pair.public as ECPublicKey)
     }
 
     override suspend fun delete(): Unit = withContext(Dispatchers.IO) {
@@ -122,18 +143,27 @@ public class AndroidKeystoreKeyStore(
     }
 }
 
-private class KeystoreSigner(private val key: PrivateKey, publicKey: ECPublicKey) : JWSSigner {
-    override val alg: String = "ES256"
-    override val publicJWK: JsonObject = ecPublicJWK(publicKey, "P-256", 32)
+private class KeystoreSigner(override val alg: String, private val key: PrivateKey, publicKey: ECPublicKey) : JWSSigner {
+    private val size = keystoreCurves.getValue(alg).second
+    override val publicJWK: JsonObject = ecPublicJWK(publicKey, mapOf("ES256" to "P-256", "ES384" to "P-384", "ES512" to "P-521").getValue(alg), size)
     override fun sign(data: ByteArray): ByteArray {
-        val der = Signature.getInstance("SHA256withECDSA").run { initSign(key); update(data); sign() }
-        return derToRaw(der, 32)
+        val der = Signature.getInstance("SHA${alg.takeLast(3)}withECDSA").run { initSign(key); update(data); sign() }
+        return derToRaw(der, size)
     }
 }
 
 /** The best place for a DPoP key on this device: the Android Keystore (StrongBox when present, else the TEE). */
 public fun preferredDPoPKeyStore(context: Context, alias: String = "${context.packageName}.oidc-dpop"): AndroidKeystoreKeyStore =
     AndroidKeystoreKeyStore(alias, preferStrongBox = true, context = context)
+
+/**
+ * A DPoP key store for the algorithms the Android Keystore cannot hold (ML-DSA, SLH-DSA, the composites, EdDSA,
+ * ES256K, RSA): a [SoftwareKeyStore] in a [KeystoreTokenStore] of its own, so the private key is encrypted at rest
+ * under an AES-256 key the Keystore holds. The trade-off against [preferredDPoPKeyStore]: the private key is decrypted
+ * into the app's memory to sign, so code running as the app could read it out; a copy of the app's files cannot.
+ */
+public fun postQuantumDPoPKeyStore(context: Context, name: String = "${context.packageName}.oidc-dpop-software"): SoftwareKeyStore =
+    SoftwareKeyStore(KeystoreTokenStore(context, fileName = "$name.keys", keyAlias = "$name.wrap"), name = "dpop-key")
 
 /**
  * Tokens (and an [AccountManager]'s account list) in the app's private storage, each value encrypted with AES-256-GCM

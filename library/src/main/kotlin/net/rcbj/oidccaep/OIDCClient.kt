@@ -32,6 +32,56 @@ public class DPoPOptions(
     public val key: DPoPKey? = null,
 )
 
+/**
+ * Encrypted ID Tokens and UserInfo responses (JWE, OpenID Connect Core section 10.2): the keys this client decrypts
+ * with and the algorithms it registered.
+ *
+ * Register the same values with the provider: `id_token_encrypted_response_alg` / `_enc`,
+ * `userinfo_encrypted_response_alg` / `_enc`, and the keys' public halves ([jwks]) as the client's `jwks` (or at its
+ * `jwks_uri`). [registrationMetadata] is that set of members. On iya-sts, the ML-KEM and HPKE algs are offered and
+ * accepted at registration only while the realm's `keys.offerKemEncryption` is on (it is off by default).
+ *
+ * When an alg is set here, the response must be encrypted with exactly it (an unencrypted ID Token or UserInfo response
+ * is refused), and the content encryption must be the `enc` set here, or, when none is, any AES-GCM `enc` (the
+ * AES-CBC-HMAC ones as well with [allowCbc]). The decrypted content must be a signed JWT, verified as an unencrypted
+ * one would be: an encrypted but unsigned token is refused.
+ */
+public class JWEDecryptionOptions(
+    /** The decryption keys; one that fits each registered alg is required. */
+    public val keys: List<JWEDecryptionKey>,
+    public val idTokenEncryptedResponseAlg: String? = null,
+    public val idTokenEncryptedResponseEnc: String? = null,
+    public val userinfoEncryptedResponseAlg: String? = null,
+    public val userinfoEncryptedResponseEnc: String? = null,
+    /** Accept A128CBC-HS256, A192CBC-HS384 and A256CBC-HS512 content encryption (iya-sts's `crypto.allowCbcJwe`). Default off. */
+    public val allowCbc: Boolean = false,
+) {
+    /** The public keys to register, as a JWK Set. */
+    public val jwks: JsonObject get() = jsonObjectOf("keys" to keys.map { it.publicJWK })
+
+    /** The client metadata to register these settings with (OpenID Connect Dynamic Client Registration section 2). */
+    public fun registrationMetadata(): JsonObject = jsonObjectOf(
+        "jwks" to jwks,
+        "id_token_encrypted_response_alg" to idTokenEncryptedResponseAlg,
+        "id_token_encrypted_response_enc" to idTokenEncryptedResponseEnc?.takeIf { idTokenEncryptedResponseAlg != null },
+        "userinfo_encrypted_response_alg" to userinfoEncryptedResponseAlg,
+        "userinfo_encrypted_response_enc" to userinfoEncryptedResponseEnc?.takeIf { userinfoEncryptedResponseAlg != null },
+    )
+
+    internal fun copy(idAlg: String?, idEnc: String?, uiAlg: String?, uiEnc: String?): JWEDecryptionOptions =
+        JWEDecryptionOptions(keys, idAlg, idEnc, uiAlg, uiEnc, allowCbc)
+
+    /** The policy for a response registered with [alg] and [enc]. */
+    internal fun policy(alg: String, enc: String?): JWEPolicy {
+        val encs = when {
+            enc != null -> setOf(enc)
+            allowCbc -> jweContentEncryptionAlgorithms.toSet()
+            else -> setOf("A128GCM", "A192GCM", "A256GCM")
+        }
+        return JWEPolicy(setOf(alg), encs)
+    }
+}
+
 /** How an [OIDCClient] behaves. Only [clientID] is required; every default is the safe one. */
 public data class OIDCClientOptions(
     /** A PUBLIC client (`token_endpoint_auth_method` none). There is no client secret. */
@@ -55,6 +105,8 @@ public data class OIDCClientOptions(
     public val requireDPoP: Boolean? = null,
     /** The only `alg` a signed UserInfo response may use. Default: any asymmetric algorithm. */
     public val userinfoSignedResponseAlg: String? = null,
+    /** Encrypted ID Tokens and UserInfo responses (JWE). Off when null: an encrypted response is then refused. */
+    public val encryption: JWEDecryptionOptions? = null,
     /** Where state, nonce and the PKCE verifier wait for the callback. */
     public val transactionStore: TransactionStore = MemoryTransactionStore(),
     /** How long an authorization request stays redeemable (seconds). */
@@ -196,6 +248,11 @@ public class OIDCClient private constructor(
             val provider = validateOpenIDProviderMetadata(metadata)
             var request = clientMetadata.with("token_endpoint_auth_method", "none")
             if (options.dpop != null && request["dpop_bound_access_tokens"] == null) request = request.with("dpop_bound_access_tokens", true)
+            options.encryption?.let { e ->
+                for ((k, v) in e.registrationMetadata()) {
+                    if (request[k] == null && (k != "jwks" || request["jwks_uri"] == null)) request = request.with(k, v)
+                }
+            }
             val registration = ClientRegistration.register(provider, request, initialAccessToken, options.allowInsecureRequests, options.transport, options.httpTimeout)
             if (registration["client_secret"] != null) {
                 // A confidential registration is not what was asked for, and this client would ignore the secret.
@@ -208,6 +265,11 @@ public class OIDCClient private constructor(
                 redirectURI = options.redirectURI ?: firstURI("redirect_uris"),
                 postLogoutRedirectURI = options.postLogoutRedirectURI ?: firstURI("post_logout_redirect_uris"),
                 idTokenSignedResponseAlg = registration.string("id_token_signed_response_alg") ?: request.string("id_token_signed_response_alg") ?: "RS256",
+                encryption = options.encryption?.let { e ->
+                    fun v(k: String) = registration.string(k) ?: request.string(k)
+                    e.copy(v("id_token_encrypted_response_alg"), v("id_token_encrypted_response_enc"), v("userinfo_encrypted_response_alg"),
+                        v("userinfo_encrypted_response_enc"))
+                },
             )
             return fromMetadata(metadata, o) to registration
         }
@@ -241,6 +303,8 @@ public class OIDCClient private constructor(
                 throw OIDCError.validation("OP does not support ID token alg ${o.idTokenSignedResponseAlg}")
             }
 
+            o.encryption?.let { e -> checkEncryption(e, m) }
+
             // PAR (RFC 9126).
             val parEndpoint = m.pushedAuthorizationRequestEndpoint
             if (m.requirePushedAuthorizationRequests && parEndpoint == null) {
@@ -254,14 +318,31 @@ public class OIDCClient private constructor(
             var dpopKey: DPoPKey? = null
             var extractable = false
             o.dpop?.let { d ->
+                // The algorithm comes from the key; an explicit alg must fit it, and the provider must accept it.
+                val offered = m.dpopSigningAlgValuesSupported
+                fun offeredCheck(alg: String) {
+                    if (offered != null && alg !in offered) {
+                        throw OIDCError.validation("The OP does not accept DPoP proofs signed $alg (dpop_signing_alg_values_supported: ${offered.joinToString(", ")})",
+                            code = "dpop_not_supported")
+                    }
+                }
                 if (d.key != null) {
+                    if (d.alg != null && d.alg != d.key.alg) throw OIDCError.usage("DPoPOptions.alg ${d.alg} does not fit the DPoP key, which signs ${d.key.alg}")
+                    offeredCheck(d.key.alg)
                     dpopKey = d.key
                     extractable = true
                 } else {
-                    val offered = m.dpopSigningAlgValuesSupported
                     val creatable = d.keyStore.supportedAlgorithms
-                    val alg = d.alg ?: (if (offered != null) creatable.firstOrNull { it in offered } else creatable.firstOrNull())
-                        ?: throw OIDCError.validation("The OP accepts no DPoP algorithm this key store creates (${creatable.joinToString(", ")})", code = "dpop_not_supported")
+                    val alg = if (d.alg != null) {
+                        if (d.alg !in creatable) {
+                            throw OIDCError.validation("The DPoP key store cannot create a ${d.alg} key (it creates ${creatable.joinToString(", ")})", code = "dpop_not_supported")
+                        }
+                        offeredCheck(d.alg)
+                        d.alg
+                    } else {
+                        (if (offered != null) creatable.firstOrNull { it in offered } else creatable.firstOrNull())
+                            ?: throw OIDCError.validation("The OP accepts no DPoP algorithm this key store creates (${creatable.joinToString(", ")})", code = "dpop_not_supported")
+                    }
                     dpopKey = DPoPKey.loadOrCreate(d.keyStore, alg)
                     extractable = d.keyStore.isExtractable
                 }
@@ -270,6 +351,33 @@ public class OIDCClient private constructor(
             val client = OIDCClient(m, o, dpopKey, extractable, usesPAR)
             o.transactionStore.sweep(o.now().plusSeconds(-o.transactionTTL))
             return client
+        }
+
+        /** Refuses encryption settings this library cannot honour, or that the provider says it does not support. */
+        private fun checkEncryption(e: JWEDecryptionOptions, m: ProviderMetadata) {
+            for ((what, alg, enc) in listOf(Triple("id_token", e.idTokenEncryptedResponseAlg, e.idTokenEncryptedResponseEnc),
+                Triple("userinfo", e.userinfoEncryptedResponseAlg, e.userinfoEncryptedResponseEnc))) {
+                if (alg == null) {
+                    if (enc != null) throw OIDCError.usage("${what}_encrypted_response_enc needs ${what}_encrypted_response_alg")
+                    continue
+                }
+                if (alg !in jweKeyManagementAlgorithms) {
+                    throw OIDCError.usage("JWE alg $alg cannot be decrypted by this library (supported: ${jweKeyManagementAlgorithms.joinToString(", ")})")
+                }
+                val integrated = HPKESuite.of(alg)?.second == false
+                if (enc != null) {
+                    if (integrated) throw OIDCError.usage("$alg (integrated HPKE) has no enc")
+                    if (enc !in jweContentEncryptionAlgorithms) throw OIDCError.usage("JWE enc $enc cannot be decrypted by this library")
+                    if (!e.allowCbc && !enc.endsWith("GCM")) throw OIDCError.usage("JWE enc $enc is AES-CBC-HMAC: set allowCbc to accept it")
+                }
+                if (e.keys.none { it.canDecrypt(alg) }) throw OIDCError.usage("No decryption key for $alg: add one (JWEDecryptionKey.generate(\"$alg\"))")
+                m.raw["${what}_encryption_alg_values_supported"].stringArrayValue?.let {
+                    if (alg !in it) throw OIDCError.validation("The OP does not support $what encryption alg $alg", code = "encryption_not_supported")
+                }
+                if (enc != null) m.raw["${what}_encryption_enc_values_supported"].stringArrayValue?.let {
+                    if (enc !in it) throw OIDCError.validation("The OP does not support $what encryption enc $enc", code = "encryption_not_supported")
+                }
+            }
         }
 
         /** The parameters of an authorization response: the query, plus any fragment, so that tokens injected in a fragment are caught. */
@@ -292,7 +400,8 @@ public class OIDCClient private constructor(
             dpop = dpopKey?.let { DPoPFeature(it.alg, it.thumbprint, dpopExtractable) },
             resourceIndicators = options.resource,
             tlsEnforced = !options.allowInsecureRequests,
-            idToken = "alg ${options.idTokenSignedResponseAlg}, typ checked, iat ≤ ${options.maxIDTokenAge.toInt()}s, at_hash, acr ${if (options.enforceACR) "enforced" else "not enforced"}",
+            idToken = "alg ${options.idTokenSignedResponseAlg}, typ checked, iat ≤ ${options.maxIDTokenAge.toInt()}s, at_hash, acr ${if (options.enforceACR) "enforced" else "not enforced"}" +
+                (options.encryption?.idTokenEncryptedResponseAlg?.let { ", encrypted $it" } ?: ""),
         )
 
     // MARK: Authorization request
@@ -412,10 +521,13 @@ public class OIDCClient private constructor(
         body.append("redirect_uri", transaction.redirectURI)
         body.append("code_verifier", transaction.codeVerifier)
         for (r in options.resource) body.append("resource", r)
-        val tokens = tokenRequest(body)
-        val idToken = tokens.string("id_token") ?: throw OIDCError.validation("Token response did not include an id_token", code = "id_token_missing")
+        var tokens = tokenRequest(body)
+        val received = tokens.string("id_token") ?: throw OIDCError.validation("Token response did not include an id_token", code = "id_token_missing")
+        // An encrypted ID token is decrypted first; the token set keeps the signed ID token inside it.
+        val idToken = openIDToken(received)
+        tokens = tokens.with("id_token", idToken)
 
-        val claims = validateIDToken(idToken, transaction.nonce, transaction.maxAge, transaction.acrValues, tokens.string("access_token"))
+        val claims = validateSignedIDToken(idToken, transaction.nonce, transaction.maxAge, transaction.acrValues, tokens.string("access_token"))
         // The request named an account; a sign-in as somebody else is not that account.
         if (transaction.expectedSub != null && claims.string("sub") != transaction.expectedSub) {
             revokeQuietly(tokens.string("access_token"), tokens.string("refresh_token"))
@@ -467,12 +579,14 @@ public class OIDCClient private constructor(
             throw OIDCError.validation("Refresh of DPoP-bound tokens returned token_type $tokenType", code = "dpop_downgrade")
         }
         var claims = previousClaims
-        tokens.string("id_token")?.let { idToken ->
+        tokens.string("id_token")?.let { received ->
             if (previousClaims == null) {
                 throw OIDCError.validation("The refresh returned an ID token, and there are no previous ID token claims to check it against (OIDC Core §12.2); pass a TokenSet or previousClaims",
                     code = "invalid_id_token")
             }
-            claims = validateIDToken(idToken, accessToken = tokens.string("access_token"), previousClaims = previousClaims)
+            val idToken = openIDToken(received)
+            tokens = tokens.with("id_token", idToken)
+            claims = validateSignedIDToken(idToken, accessToken = tokens.string("access_token"), previousClaims = previousClaims)
         }
         if (tokens["refresh_token"] == null) tokens = tokens.with("refresh_token", refreshToken)
         if (tokens["id_token"] == null && previous?.idToken != null) tokens = tokens.with("id_token", previous.idToken)
@@ -524,9 +638,22 @@ public class OIDCClient private constructor(
             val error = Regex("error=\"([^\"]+)\"").find(www)?.groupValues?.get(1) ?: "invalid_token"
             throw OIDCError.oauth(error, www, status = 401)
         }
-        val claims: JsonObject = if ((res.header("content-type") ?: "").contains("application/jwt")) {
+        val encryptedAlg = options.encryption?.userinfoEncryptedResponseAlg
+        val isJWT = (res.header("content-type") ?: "").contains("application/jwt")
+        if (encryptedAlg != null && (!isJWT || res.text.trim().count { it == '.' } != 4)) {
+            throw OIDCError.validation("The UserInfo response is not encrypted, though this client registered $encryptedAlg", code = "invalid_userinfo")
+        }
+        val claims: JsonObject = if (isJWT) {
+            var jwt = res.text.trim()
+            if (jwt.count { it == '.' } == 4) {
+                val e = options.encryption
+                if (encryptedAlg == null || e == null) {
+                    throw OIDCError.validation("The UserInfo response is encrypted, and this client has no UserInfo encryption configured", code = "invalid_userinfo")
+                }
+                jwt = openNested(jwt, e, e.policy(encryptedAlg, e.userinfoEncryptedResponseEnc), "UserInfo response", "invalid_userinfo")
+            }
             try {
-                verifyJWT(res.text.trim(), jwks, JWTVerifyOptions(
+                verifyJWT(jwt, jwks, JWTVerifyOptions(
                     algorithms = options.userinfoSignedResponseAlg?.let { listOf(it) } ?: asymmetricJWSAlgorithms,
                     issuer = metadata.issuer, audience = listOf(options.clientID), clockTolerance = options.clockTolerance, now = now)).second
             } catch (e: JOSEError) {
@@ -606,9 +733,46 @@ public class OIDCClient private constructor(
 
     // MARK: ID token validation (OIDC Core §3.1.3.7, §12.2; RFC 8725)
 
-    /** Validates an ID token and returns its claims. */
+    /**
+     * Validates an ID token and returns its claims. An encrypted ID token (a JWE, with [JWEDecryptionOptions]) is
+     * decrypted first, and the signed ID token inside it validated.
+     */
     public suspend fun validateIDToken(idToken: String, nonce: String? = null, maxAge: Int? = null, acrValues: String? = null,
-                                       accessToken: String? = null, previousClaims: JsonObject? = null): JsonObject {
+                                       accessToken: String? = null, previousClaims: JsonObject? = null): JsonObject =
+        validateSignedIDToken(openIDToken(idToken), nonce, maxAge, acrValues, accessToken, previousClaims)
+
+    /**
+     * The signed ID token in [received]: [received] itself when this client has no ID token encryption registered, else
+     * the nested JWS of the JWE [received] must be. Encryption registered and a plain JWS received is a downgrade.
+     */
+    internal fun openIDToken(received: String): String {
+        val e = options.encryption
+        val alg = e?.idTokenEncryptedResponseAlg
+        val parts = received.count { it == '.' } + 1
+        if (alg == null) {
+            if (parts == 5) throw OIDCError.validation("The ID token is encrypted, and this client has no ID token encryption configured", code = "invalid_id_token")
+            return received
+        }
+        if (parts != 5) throw OIDCError.validation("The ID token is not encrypted, though this client registered $alg", code = "invalid_id_token")
+        return openNested(received, e, e.policy(alg, e.idTokenEncryptedResponseEnc), "ID token", "invalid_id_token")
+    }
+
+    /** Decrypts a JWE whose content must be a signed JWT (OIDC Core section 10.2: sign, then encrypt), and returns that JWT. */
+    private fun openNested(token: String, e: JWEDecryptionOptions, policy: JWEPolicy, what: String, code: String): String {
+        val decrypted = try {
+            decryptJWE(token, e.keys, policy)
+        } catch (x: JOSEError) {
+            throw OIDCError.validation("$what decryption failed: $x", code = code)
+        }
+        val inner = decrypted.plaintext.decodeToString()
+        if (inner.count { it == '.' } != 2 || (try { CompactJWS(inner) } catch (x: Exception) { null }) == null) {
+            throw OIDCError.validation("The encrypted $what does not hold a signed JWT: an unsigned one is refused", code = code)
+        }
+        return inner
+    }
+
+    private suspend fun validateSignedIDToken(idToken: String, nonce: String? = null, maxAge: Int? = null, acrValues: String? = null,
+                                              accessToken: String? = null, previousClaims: JsonObject? = null): JsonObject {
         val expectedAlg = options.idTokenSignedResponseAlg
         val header = try { CompactJWS(idToken).header } catch (e: Exception) {
             throw OIDCError.validation("ID token is not a valid JWS", code = "invalid_id_token")
