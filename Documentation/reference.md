@@ -41,7 +41,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 | **Authorization response hygiene** | Refuses tokens in the front channel (`access_token`, `id_token` and so on, including in the fragment) and repeated parameters. |
 | **PAR** (RFC 9126) | The authorization request is pushed to the OP, so only `client_id` and `request_uri` pass through the browser. Used automatically when advertised (`par = PARMode.AUTO`), and required when the OP sets `require_pushed_authorization_requests`. |
 | **DPoP** (RFC 9449) | Access and refresh tokens are bound to a key. `AndroidKeystoreKeyStore` generates it in the **Android Keystore**, in StrongBox when the device has it, else the TEE: the app can ask it to sign but nothing can read it out, so stolen tokens are useless on any other device. `preferredDPoPKeyStore(context)` returns one. The authorization code is bound too (`dpop_jkt`). Proofs are sent to the token endpoint, UserInfo, the SSF endpoints and your own APIs (`fetchResource`). Server nonces are handled (one retry on `use_dpop_nonce`). With DPoP on, a `Bearer` token response is refused (`requireDPoP`, default on), and a DPoP-bound grant is never refreshed into a Bearer one. |
-| **ID token validation** | Covers everything in OIDC Core §3.1.3.7: signature against the JWKS with the expected `alg` only, `iss`, `aud`, `azp`, `exp`, `iat` (no older than `maxIDTokenAge`), `nonce`, `at_hash`, `max_age`/`auth_time`, and the refresh rules in §12.2. It also refuses other JWT types presented as ID tokens (`typ` `at+jwt`, `logout+jwt` and so on), unknown `crit` headers, and an `acr` outside the requested `acr_values` (`enforceACR`). Signatures are verified with the platform's JCA: RSA (PKCS#1 v1.5 and PSS), ECDSA P-256/384/521, and Ed25519 where the platform provides it. |
+| **ID token validation** | Covers everything in OIDC Core §3.1.3.7: signature against the JWKS with the expected `alg` only, `iss`, `aud`, `azp`, `exp`, `iat` (no older than `maxIDTokenAge`), `nonce`, `at_hash`, `max_age`/`auth_time`, and the refresh rules in §12.2. It also refuses other JWT types presented as ID tokens (`typ` `at+jwt`, `logout+jwt` and so on), unknown `crit` headers, and an `acr` outside the requested `acr_values` (`enforceACR`). Signatures are verified with an asymmetric algorithm only (see [Signature algorithms](../docs/algorithms.md#signature-algorithms)). |
 | **TLS** | Every OP endpoint, every SSF transmitter URL (including the JWKS and the stream's poll endpoint), the registration endpoint and `registration_client_uri` must use `https`. Loopback `http` is allowed for local development. `TLSTrust` adds a private CA's root, or a whole chain, as trust anchors, with or without the system roots; the host name is still checked. |
 | **HTTP** | `OkHttpTransport` has no cookie jar and no cache, and never follows a redirect. |
 | **Audience-restricted tokens** | RFC 8707 resource indicators (`resource`) on the authorization, token and refresh requests. |
@@ -60,6 +60,10 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 - A `WebView` sign-in, on purpose.
 - A sign-in that survives the death of the app's process: transactions are in memory, so the redirect must come back to the process that started the sign-in.
 - A Maven publication (for now).
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../docs/algorithms.md).
 
 ## Signing in
 
@@ -289,7 +293,8 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 | `resource` | `emptyList()` |
 | `idTokenSignedResponseAlg` | `"RS256"` |
 | `par` | `PARMode.AUTO` |
-| `dpop` | `null` (off); `DPoPOptions(keyStore, alg, key)`, whose `keyStore` defaults to `MemoryKeyStore()` |
+| `dpop` | `null` (off); `DPoPOptions(keyStore, alg, key)`, whose `keyStore` defaults to `MemoryKeyStore()`. `alg` must fit `key` and the store and be in the provider's `dpop_signing_alg_values_supported` |
+| `encryption` | `null` (an encrypted ID Token or UserInfo response is refused); `JWEDecryptionOptions(keys, idTokenEncryptedResponseAlg, idTokenEncryptedResponseEnc, userinfoEncryptedResponseAlg, userinfoEncryptedResponseEnc, allowCbc)`: see [Encryption algorithms](../docs/algorithms.md#encryption-algorithms) |
 | `requireDPoP` | `null`: true when `dpop` is set |
 | `userinfoSignedResponseAlg` | `null`: any asymmetric algorithm |
 | `transactionStore` | `MemoryTransactionStore()` |
@@ -385,14 +390,16 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 |---|---|---|
 | `KeystoreTokenStore(context, fileName, keyAlias)` | tokens | AES-256-GCM under an Android Keystore key (`<package>.oidc-tokens-key`), values in `SharedPreferences` (`<package>.oidc-tokens`). `securityLevel()`. |
 | `MemoryTokenStore()` | tokens | The default. Nothing persists. |
-| `AndroidKeystoreKeyStore(alias, preferStrongBox, context)` | DPoP key | ES256, non-extractable, StrongBox first. `securityLevel()` → `KeySecurityLevel` (`STRONGBOX`, `TRUSTED_ENVIRONMENT`, `SOFTWARE`, `UNKNOWN`). |
+| `AndroidKeystoreKeyStore(alias, preferStrongBox, context)` | DPoP key | ES256 (StrongBox first), ES384, ES512 (TEE); non-extractable. `securityLevel()` → `KeySecurityLevel` (`STRONGBOX`, `TRUSTED_ENVIRONMENT`, `SOFTWARE`, `UNKNOWN`). |
 | `preferredDPoPKeyStore(context, alias)` | DPoP key | An `AndroidKeystoreKeyStore` named `<package>.oidc-dpop`. |
-| `MemoryKeyStore()` | DPoP key | ES256/384/512 software key; a new key every launch. The default. |
+| `postQuantumDPoPKeyStore(context, name)` | DPoP key | A `SoftwareKeyStore` in a `KeystoreTokenStore` of its own: any of `dpopAlgorithms`, post-quantum included; the private JWK encrypted at rest under a Keystore AES key, decrypted into memory to sign. |
+| `SoftwareKeyStore(tokenStore, name)` | DPoP key | A software key (`SoftwareSigner`) for any of `dpopAlgorithms`, kept as a private JWK in any `TokenStore`. |
+| `MemoryKeyStore()` | DPoP key | A software key for any of `dpopAlgorithms`; a new key every launch. The default. |
 | `MemoryTransactionStore()` | sign-ins in progress | The default. |
 
 Your own stores implement `TokenStore`, `DPoPKeyStore` or `TransactionStore`; your own networking implements `HttpTransport` (`suspend fun send(request: HttpRequest, timeoutSeconds: Double): HttpResponse`). `OkHttpTransport(trust, insecureSkipTLSVerification)` is the default; `TLSTrust(certificates, includeSystemRoots)` and `TLSTrust.fromPemOrDer(entries, includeSystemRoots)` describe extra anchors.
 
-**JOSE and helpers:** `DPoPKey`, `DPoPKeyStore`, `dpopAlgorithms`, `htuOf(url)`, `JWSSigner`, `SoftwareECSigner`, `signJWS`, `decodeProtectedHeader`, `decodeUnverifiedJWTPayload` (for display only), `jwkThumbprint`, `asymmetricJWSAlgorithms`, `supportedIDTokenAlgorithms`, `generateCodeVerifier()`, `codeChallengeS256(verifier)`, `randomToken(bytes)`, `Base64URL`, `FormParameters`; discovery: `discoverOpenIDProvider(metadataURL | issuer, …)`, `validateOpenIDProviderMetadata`, `discoverSSFTransmitter`, `oidcDiscoveryURL`, `wellKnownURLs`, `clearDiscoveryCache()`; JSON: `parseJson`, `jsonOf`, `jsonObjectOf`, `JsonObject.string(key)`, `JsonElement.jsonString(pretty)`, `emptyJsonObject`.
+**JOSE and helpers:** `DPoPKey`, `DPoPKeyStore`, `dpopAlgorithms`, `signingAlgorithms`, `htuOf(url)`, `JWSSigner`, `SoftwareSigner` (`generate(alg, curve)`, `fromJWK(jwk, alg)`, `fromPKCS8(der, alg)`, `privateJWK`), `SoftwareECSigner`, `JWEDecryptionKey` (`generate(alg, kid, curve)`, `fromJWK(jwk)`, `loadOrCreate(store, alg, name)`, `publicJWK`, `privateJWK`, `kid`, `alg`, `canDecrypt(alg)`), `JWEDecryptionOptions` (`jwks`, `registrationMetadata()`), `jweKeyManagementAlgorithms`, `jweContentEncryptionAlgorithms`, `signJWS`, `decodeProtectedHeader`, `decodeUnverifiedJWTPayload` (for display only), `jwkThumbprint`, `asymmetricJWSAlgorithms`, `supportedIDTokenAlgorithms`, `generateCodeVerifier()`, `codeChallengeS256(verifier)`, `randomToken(bytes)`, `Base64URL`, `FormParameters`; discovery: `discoverOpenIDProvider(metadataURL | issuer, …)`, `validateOpenIDProviderMetadata`, `discoverSSFTransmitter`, `oidcDiscoveryURL`, `wellKnownURLs`, `clearDiscoveryCache()`; JSON: `parseJson`, `jsonOf`, `jsonObjectOf`, `JsonObject.string(key)`, `JsonElement.jsonString(pretty)`, `emptyJsonObject`.
 
 **Errors:** `OIDCError` with `kind` (`GENERAL`, `OAUTH`, `VALIDATION`, `SET_VALIDATION`, `SSF`), `code`, `message`, `status`, `response`, `cause`, `oauthError`, `oauthErrorDescription`, `errorURI`, `context`, `account`, `retryable`, `isUserCancellation`; `OIDCError.USER_CANCELLED_CODE`, `OIDCError.wrap(throwable)`. The [guide](android-app-guide.md#11-errors) lists the codes.
 

@@ -16,9 +16,15 @@ An OpenID Connect client library for **native Android apps**, written in Kotlin,
 
 - **Sign-in in the system browser** (RFC 8252): a Custom Tab, with the redirect to a private-use scheme (`com.example.app:/callback`) received by the library's own activity. A loopback redirect (`LoopbackWebAuthenticator`) is also supported.
 - **Authorization Code + PKCE S256**, state and nonce (random, single use, constant-time compared), RFC 9207 issuer identification, **PAR** (RFC 9126), **DPoP** (RFC 9449) with the key generated in the **Android Keystore** (StrongBox when the device has one, else the TEE; never extractable), RFC 8707 resource indicators, full ID token validation (OIDC Core 3.1.3.7, 12.2; RFC 8725).
+- **Every signature iya-sts makes** on an ID token, a signed UserInfo response or a SET, with asymmetric algorithms only (a public client has no secret). See [Signature algorithms](docs/algorithms.md#signature-algorithms).
+- **DPoP proofs with every algorithm iya-sts accepts**, post-quantum included (ML-DSA, SLH-DSA, composite ML-DSA), and **encrypted ID Tokens and UserInfo** (JWE: RSA-OAEP-256, ECDH-ES, ML-KEM, HPKE with X-Wing). See [Signed by the library](docs/algorithms.md#signed-by-the-library) and [Encryption algorithms](docs/algorithms.md#encryption-algorithms).
 - **Several accounts, one active**: `AccountManager` keeps each account's tokens (encrypted at rest by `KeystoreTokenStore`, AES-256-GCM under a Keystore key), refreshes the active account's before they expire, and can resume, re-authenticate, sign out (RP-Initiated Logout) and forget accounts.
 - **CAEP receiver** (`SSFReceiver`): SSF 1.0 stream management and RFC 8936 poll delivery authorised by the signed-in person's DPoP-bound token, SET validation (RFC 8417), one handler per CAEP event, replay protection, acknowledgement only after the handlers succeed.
 - **Private CAs without turning TLS off**: `TrustedCertificates` names the trust anchors; `InsecureSkipTLSVerification` exists for local test providers only.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Use
 

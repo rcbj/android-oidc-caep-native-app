@@ -25,11 +25,21 @@ import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.PSSParameterSpec
 import java.security.spec.RSAPublicKeySpec
-import java.security.spec.X509EncodedKeySpec
 import java.time.Instant
 
-/** Asymmetric JWS algorithms this library can verify. A public client has no secret, so HS* is not among them. */
-public val asymmetricJWSAlgorithms: List<String> = listOf("RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519")
+/**
+ * Asymmetric JWS algorithms this library can verify. A public client has no secret, so HS* is not among them.
+ *
+ * RSA (PKCS #1 v1.5, PSS) and ECDSA P-256/384/521 use the platform's JCA. EdDSA (Ed25519 and Ed448; the key's `crv`
+ * decides, RFC 8037), ES256K (RFC 8812), ML-DSA (FIPS 204, RFC 9964), SLH-DSA (FIPS 205) and the composite ML-DSA
+ * algorithms of draft-ietf-jose-pq-composite-sigs (-07, both ECDSA encodings, and the -03 ML-DSA-65-Ed25519 and
+ * ML-DSA-87-Ed448) use BouncyCastle's lightweight API. `Ed25519` is RFC 9864's fully specified name: an Ed25519 key only.
+ */
+public val asymmetricJWSAlgorithms: List<String> = listOf(
+    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "ES256K", "EdDSA", "Ed25519",
+    "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s",
+    "ML-DSA-44-ES256", "ML-DSA-65-ES256", "ML-DSA-65-ES384", "ML-DSA-87-ES384", "ML-DSA-44-Ed25519", "ML-DSA-65-Ed25519", "ML-DSA-87-Ed448",
+)
 
 /** ID token algorithms this library can verify. */
 public val supportedIDTokenAlgorithms: List<String> = asymmetricJWSAlgorithms
@@ -40,6 +50,8 @@ internal sealed class JOSEError(message: String) : Exception(message) {
     class NotSupported(m: String) : JOSEError(m)
     class AlgNotAllowed(m: String) : JOSEError(m)
     class SignatureFailed : JOSEError("signature verification failed")
+    /** Every cryptographic failure of a JWE decryption, whatever its cause: one error, so none can be told apart. */
+    class DecryptionFailed : JOSEError("decryption operation failed")
     class ClaimFailed(val claim: String, m: String) : JOSEError(m)
     class Expired(val claim: String, m: String) : JOSEError(m)
     /** May pass after the JWKS is fetched again. */
@@ -91,9 +103,16 @@ internal fun ecParameters(curveName: String): ECParameterSpec =
 
 /** A public key from a JWK (RFC 7517), ready to verify signatures. */
 internal class VerificationKey(jwk: JsonObject) {
-    private val key: PublicKey
+    /** The platform key (RSA, ECDSA P-256/384/521); null for the keys verified with BouncyCastle. */
+    private val key: PublicKey?
+    /** The raw public key of an OKP or AKP JWK (`x` or `pub`). */
+    private val raw: ByteArray?
+    /** The secp256k1 point of an ES256K key. */
+    private val k1: org.bouncycastle.crypto.params.ECPublicKeyParameters?
     private val kty: String
     private val crv: String?
+    /** An AKP key's `alg`, which binds it to one algorithm (RFC 9964 section 3). */
+    private val akpAlg: String?
 
     init {
         fun bytes(name: String): ByteArray {
@@ -103,6 +122,9 @@ internal class VerificationKey(jwk: JsonObject) {
         }
         kty = jwk.string("kty") ?: throw JOSEError.NotSupported("Unsupported key type (none)")
         crv = jwk.string("crv")
+        var raw: ByteArray? = null
+        var k1: org.bouncycastle.crypto.params.ECPublicKeyParameters? = null
+        var akpAlg: String? = null
         key = when (kty) {
             "RSA" -> {
                 val n = BigInteger(1, bytes("n"))
@@ -113,31 +135,47 @@ internal class VerificationKey(jwk: JsonObject) {
                 }
             }
             "EC" -> {
-                val (name, size) = curves[crv] ?: throw JOSEError.NotSupported("Unsupported EC curve ${crv ?: "(none)"}")
                 val x = bytes("x")
                 val y = bytes("y")
-                if (x.size != size || y.size != size) throw JOSEError.Invalid("Invalid EC public key")
-                try {
-                    KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(BigInteger(1, x), BigInteger(1, y)), ecParameters(name)))
-                } catch (e: Exception) {
-                    throw JOSEError.Invalid("Invalid EC public key")
+                if (crv == "secp256k1") {
+                    if (x.size != 32 || y.size != 32) throw JOSEError.Invalid("Invalid EC public key")
+                    k1 = BCCurve.SECP256K1.point(byteArrayOf(0x04) + x + y) ?: throw JOSEError.Invalid("Invalid EC public key")
+                    null
+                } else {
+                    val (name, size) = curves[crv] ?: throw JOSEError.NotSupported("Unsupported EC curve ${crv ?: "(none)"}")
+                    if (x.size != size || y.size != size) throw JOSEError.Invalid("Invalid EC public key")
+                    try {
+                        KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(BigInteger(1, x), BigInteger(1, y)), ecParameters(name)))
+                    } catch (e: Exception) {
+                        throw JOSEError.Invalid("Invalid EC public key")
+                    }
                 }
             }
             "OKP" -> {
-                if (crv != "Ed25519") throw JOSEError.NotSupported("Unsupported OKP curve ${crv ?: "(none)"}")
-                val x = bytes("x")
-                if (x.size != 32) throw JOSEError.Invalid("Invalid Ed25519 public key")
-                // SubjectPublicKeyInfo for Ed25519 (RFC 8410): the OID 1.3.101.112 and the raw key.
-                val spki = byteArrayOf(0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00) + x
-                try { KeyFactory.getInstance("Ed25519").generatePublic(X509EncodedKeySpec(spki)) } catch (e: Exception) {
-                    throw JOSEError.NotSupported("Ed25519 is not available on this platform")
+                val size = when (crv) {
+                    "Ed25519" -> 32
+                    "Ed448" -> 57
+                    else -> throw JOSEError.NotSupported("Unsupported OKP curve ${crv ?: "(none)"}")
                 }
+                raw = bytes("x")
+                if (raw.size != size) throw JOSEError.Invalid("Invalid $crv public key")
+                null
+            }
+            "AKP" -> {
+                val alg = jwk.string("alg")
+                if (alg == null || alg !in akpAlgorithms) throw JOSEError.NotSupported("Unsupported AKP key algorithm ${alg ?: "(none)"}")
+                akpAlg = alg
+                raw = bytes("pub")
+                null
             }
             else -> throw JOSEError.NotSupported("Unsupported key type $kty")
         }
+        this.raw = raw
+        this.k1 = k1
+        this.akpAlg = akpAlg
     }
 
-    /** Verifies [signature] over [input] with [alg]. A key of the wrong type for [alg] fails. */
+    /** Verifies [signature] over [input] with [alg]. A key of the wrong type, curve or algorithm for [alg] fails. */
     fun verify(alg: String, signature: ByteArray, input: ByteArray): Boolean = try {
         when {
             kty == "RSA" && alg in setOf("RS256", "RS384", "RS512") ->
@@ -146,8 +184,18 @@ internal class VerificationKey(jwk: JsonObject) {
             kty == "EC" && alg == "ES256" && crv == "P-256" -> ecdsa("SHA256withECDSA", signature, 32, input)
             kty == "EC" && alg == "ES384" && crv == "P-384" -> ecdsa("SHA384withECDSA", signature, 48, input)
             kty == "EC" && alg == "ES512" && crv == "P-521" -> ecdsa("SHA512withECDSA", signature, 66, input)
-            kty == "OKP" && (alg == "EdDSA" || alg == "Ed25519") ->
-                Signature.getInstance("Ed25519").run { initVerify(key); update(input); verify(signature) }
+            kty == "EC" && alg == "ES256K" && crv == "secp256k1" && k1 != null -> signature.size == 64 &&
+                ecdsaVerify(k1, org.bouncycastle.crypto.digests.SHA256Digest(), input,
+                    BigInteger(1, signature.copyOfRange(0, 32)), BigInteger(1, signature.copyOfRange(32, 64)))
+            // EdDSA (RFC 8037): the key's crv names the curve. Ed25519 (RFC 9864) is that curve alone.
+            kty == "OKP" && alg == "EdDSA" -> eddsaVerify(crv!!, raw!!, input, signature)
+            kty == "OKP" && alg == "Ed25519" && crv == "Ed25519" -> eddsaVerify("Ed25519", raw!!, input, signature)
+            kty == "AKP" && alg == akpAlg -> {
+                val pub = raw!!
+                mldsaOf(alg)?.let { mldsaVerify(it, pub, input, signature) }
+                    ?: Composite.of(alg)?.verify(pub, input, signature)
+                    ?: slhdsaVerify(alg, pub, input, signature)
+            }
             else -> false
         }
     } catch (e: Exception) {
@@ -225,7 +273,11 @@ internal fun jwkIsUsableFor(jwk: JsonObject, alg: String): Boolean {
         "ES256" -> kty == "EC" && crv == "P-256"
         "ES384" -> kty == "EC" && crv == "P-384"
         "ES512" -> kty == "EC" && crv == "P-521"
-        "EdDSA", "Ed25519" -> kty == "OKP" && crv == "Ed25519"
+        "ES256K" -> kty == "EC" && crv == "secp256k1"
+        "EdDSA" -> kty == "OKP" && (crv == "Ed25519" || crv == "Ed448")
+        "Ed25519" -> kty == "OKP" && crv == "Ed25519"
+        // An AKP key is bound to one algorithm: its alg is required and must be this one.
+        in akpAlgorithms -> kty == "AKP" && jwk.string("alg") == alg
         else -> false
     }
 }
@@ -236,6 +288,7 @@ public fun jwkThumbprint(jwk: JsonObject): String {
         "EC" -> listOf("crv", "kty", "x", "y")
         "RSA" -> listOf("e", "kty", "n")
         "OKP" -> listOf("crv", "kty", "x")
+        "AKP" -> listOf("alg", "kty", "pub") // RFC 9964 section 5
         else -> emptyList()
     }
     val json = "{" + members.joinToString(",") { "\"$it\":\"${jwk.string(it) ?: ""}\"" } + "}"

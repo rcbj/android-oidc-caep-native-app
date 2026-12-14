@@ -6,7 +6,7 @@ title: android-oidc-caep-native-app
 
 An OpenID Connect client library for **native Android apps**, written in Kotlin. It runs in the app as a **public client**, with no client secret. It is the Android counterpart of the Swift library [swift-oidc-caep-native-app](https://rcbj.github.io/swift-oidc-caep-native-app/) (macOS), itself the native port of the JavaScript library [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/). It covers:
 
-- **Signing in:** Authorization Code with PKCE, PAR, DPoP-bound tokens, RFC 9207 mix-up defence, and full ID token validation. The sign-in page opens in the system browser through a Custom Tab (RFC 8252), never in a `WebView`.
+- **Signing in:** Authorization Code with PKCE, PAR, DPoP-bound tokens, RFC 9207 mix-up defence, and full ID token validation, with every asymmetric algorithm iya-sts signs with (the list is in the reference's [Signature algorithms](algorithms.md#signature-algorithms)). The sign-in page opens in the system browser through a Custom Tab (RFC 8252), never in a `WebView`.
 - **Tokens:** cached encrypted at rest (AES-256-GCM under an Android Keystore key) and refreshed before they expire.
 - **DPoP keys:** generated in the Android Keystore, in StrongBox when the device has it, else the TEE, so the private key can never be read out.
 - **Several accounts:** several people signed in to one app, with one active account.
@@ -41,7 +41,7 @@ Its dependencies (OkHttp, kotlinx.coroutines, kotlinx.serialization, `androidx.b
   - calling your APIs;
   - receiving CAEP events;
   - signing out, errors, the manifest, backups and troubleshooting.
-- **[API reference](reference.md):** the security features, every option and its default, the methods and events, and the CAEP event table.
+- **[API reference](reference.md):** the security features, every option and its default, the methods and events, the CAEP event table, and the [signature algorithms](algorithms.md#signature-algorithms) the library verifies.
 - **[API reference (Dokka)](api/)**, generated from the source for every public declaration.
 - **[Running the demo](demo.md):** a complete Jetpack Compose app built this way, with several accounts, a CAEP event log and an event-type picker, and how to run it on the Android emulator against iya-sts.
 - **[Android and macOS](android.md):** every difference from the Swift library.

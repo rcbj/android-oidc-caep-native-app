@@ -34,7 +34,7 @@ This page lists every difference. A difference not listed here is a bug in one o
 | **Events** | `EventHub.stream()` → `AsyncStream` | `EventHub.flow()` → `Flow` |
 | **Logging** | standard output and error | Logcat, tag `OIDCCAEPClient` |
 | **Errors specific to storage** | `keychain_error`, `secure_enclave_unavailable` | `store_error`, `keystore_unavailable` |
-| **Signature verification** | CryptoKit / swift-crypto | The platform's JCA (Conscrypt); Ed25519 where the platform provides it |
+| **Signature verification** | CryptoKit / swift-crypto | The platform's JCA (Conscrypt) for RSA and ECDSA P-256/384/521; BouncyCastle's lightweight API (`bcprov-jdk18on`, never registered as a JCA provider) for EdDSA on Ed25519 and Ed448, ES256K, ML-DSA, SLH-DSA and the composite ML-DSA algorithms, which Android's providers lack on most API levels. Every algorithm: [Signature algorithms](algorithms.md#signature-algorithms) |
 | **Demo user interface** | SwiftUI (GTK 4 on Linux) | Jetpack Compose |
 | **Demo's TLS default** | Certificates verified (Linux: off) | Certificates verified against iya-sts's root only, written by `scripts/setup-emulator.sh` |
 | **Minimum OS** | macOS 13 (demo: 14) | Android 9, API 28 |
@@ -79,7 +79,7 @@ The rule is the same on both platforms: **tokens in the platform's secure storag
 
 `KeystoreTokenStore` keeps the ciphertext in the app's private `SharedPreferences` (`<package>.oidc-tokens`) and the AES key in the Keystore (`<package>.oidc-tokens-key`). Exclude the file from backups: the key is never backed up, so restored ciphertext cannot be decrypted. `AndroidKeystoreKeyStore` keeps the P-256 key under `<package>.oidc-dpop`. Both report where their key lives with `securityLevel()`.
 
-There is no counterpart of `KeychainKeyStore` (a software DPoP key persisted in the Keychain): on Android the Keystore is always available, so a hardware-backed key is always possible. `MemoryKeyStore` still creates ES256, ES384 and ES512 software keys for tests.
+`AndroidKeystoreKeyStore` makes ES256 (StrongBox first), ES384 and ES512 keys. The Keystore cannot hold a post-quantum key, so a post-quantum DPoP key is a software key: `SoftwareKeyStore`, the counterpart of `KeychainKeyStore`, keeps it as a private JWK in any `TokenStore`, and `postQuantumDPoPKeyStore(context)` puts it in a `KeystoreTokenStore`, encrypted at rest under a Keystore AES key. The private key is decrypted into memory to sign, so it is weaker than a Keystore key against code running as the app; a copy of the app's files is useless without the Keystore. `MemoryKeyStore` creates a software key for any DPoP algorithm, new every launch.
 
 ## TLS trust
 
