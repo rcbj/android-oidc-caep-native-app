@@ -12,6 +12,11 @@ An OpenID Connect client library for **native Android apps**, written in Kotlin,
 | [`Documentation`](Documentation) | The integration guide and the API reference. |
 | [`docs`](docs) | The GitHub Pages site. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## What it does
 
 - **Sign-in in the system browser** (RFC 8252): a Custom Tab, with the redirect to a private-use scheme (`com.example.app:/callback`) received by the library's own activity. A loopback redirect (`LoopbackWebAuthenticator`) is also supported.

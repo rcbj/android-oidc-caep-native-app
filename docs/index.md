@@ -14,6 +14,11 @@ An OpenID Connect client library for **native Android apps**, written in Kotlin.
 
 Everything is in the package `net.rcbj.oidccaep`. The library needs Android 9 (API 28) or later; its dependencies are kotlinx.coroutines, kotlinx.serialization-json, OkHttp and androidx.browser. The API follows the Swift library's, with Kotlin's conventions; [Android and macOS](android.md) lists every difference.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
+
 ## Install
 
 The library is on [Maven Central](https://central.sonatype.com/artifact/com.iyasec/oidc-caep-android) as `com.iyasec:oidc-caep-android`; Maven Central is among the repositories every Android project already uses. In the app module's `build.gradle.kts`:

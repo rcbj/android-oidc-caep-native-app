@@ -10,6 +10,11 @@ It is the Kotlin port of the Swift library [swift-oidc-caep-native-app](https://
 
 **New to the library?** [Building a native Android app](android-app-guide.md) walks through it step by step: registering the app, the configuration file, sign-in, storage, calling APIs, CAEP events, sign-out and the manifest. This page is the reference. The [Dokka reference](https://rcbj.github.io/android-oidc-caep-native-app/api/) documents every public declaration.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../docs/algorithms.md).
+
 ## Installing
 
 `com.iyasec:oidc-caep-android` on Maven Central, with its dependencies:
