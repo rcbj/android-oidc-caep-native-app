@@ -6,6 +6,7 @@
 - section: Start here
   items:
     - { title: Overview, url: / }
+    - { title: Signature and encryption algorithms, url: /algorithms.html }
     - { title: Building a native Android app, url: /android-app-guide.html }
     - { title: API reference, url: /reference.html }
     - { title: API reference (Dokka), url: /api/ }
