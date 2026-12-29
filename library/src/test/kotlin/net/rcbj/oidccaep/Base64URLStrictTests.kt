@@ -53,7 +53,8 @@ class Base64URLStrictTests {
 
     /** The signature segment, for a Nimbus row and for iya rows, through the receiver and through the Nimbus route. */
     @Test fun testANonCanonicalJWSSegmentIsRefused() = runBlocking {
-        for (name in listOf("ES256", "RS256", "PS256", "EdDSA-ed25519", "ES256K", "ML-DSA-44")) {
+        // RS256 and PS256 vectors have no segment with unused bits (each a multiple of three octets): ES256 is the Nimbus row.
+        for (name in listOf("ES256", "ES384", "EdDSA-ed25519", "ES256K", "ML-DSA-44")) {
             val (jwk, token) = jwsVector(name)
             assertTrue(name, VerificationKey(jwk).verify(com.nimbusds.jose.JWSObject.parse(token)))
             val parts = token.split(".")
