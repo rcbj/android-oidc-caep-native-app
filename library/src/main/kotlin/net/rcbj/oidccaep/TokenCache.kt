@@ -112,7 +112,9 @@ public interface CacheKeyProvider {
 /**
  * A provider that asks [primary] once, the first time a key is needed, and uses [CacheKeyProvider.random] instead
  * when it fails, or when a key it gave fails later ([demote]). Every failure is silent: the cache then works as a
- * memory cache does, and entries the primary sealed simply no longer open (no session).
+ * memory cache does, and entries the primary sealed simply no longer open (no session). The fallback has an index
+ * key of its own, so it also reads and writes other slots: an account whose tokens the primary sealed finds none
+ * under the fallback's slot and becomes tokens-missing, and the primary's entries stay where they were, unread.
  */
 internal class FallbackCacheKeyProvider(private val label: String, private val primary: () -> CacheKeyProvider) : CacheKeyProvider {
     @Volatile private var resolved: CacheKeyProvider? = null

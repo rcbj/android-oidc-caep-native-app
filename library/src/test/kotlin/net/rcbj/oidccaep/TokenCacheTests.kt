@@ -658,6 +658,26 @@ class TokenCacheRevocationTests {
         assertNull(TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
     }
 
+    @Test fun testActivationOfExpiredTokensWithoutARefreshTokenIsTokensMissing() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val keys = fixedKeys("a")
+        val first = managerOver(store, keys, op).restore()
+        val signedIn = first.signIn(StubBrowser(op))
+        val alice = signedIn.account.key
+        first.close()
+        TokenManager(first.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
+            .set(alice, signedIn.tokenSet.copy(expiresAt = 1, refreshToken = null))
+        val errors = Collections.synchronizedList(mutableListOf<String>())
+        val second = managerOver(store, keys, op)
+        second.events.subscribe { if (it is AccountManager.Event.ActivationError) errors.add(it.error.code ?: "") }
+        second.restore()
+        // The tokens opened and are expired with nothing to refresh them: removed, as before, with no error.
+        assertTrue(errors.isEmpty())
+        assertEquals(Account.Status.TOKENS_MISSING, second.get(alice)?.status)
+        assertNull(TokenManager(first.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
+    }
+
     @Test fun testActivationKeepsTokensThatDoNotOpenNow() = runBlocking {
         val op = StubOP()
         val store = PlainStore()

@@ -341,17 +341,19 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         mustGet(key)
         if (accounts[key]?.status == Account.Status.SIGNED_IN) {
             var ts = tokens.get(key)
+            // Decided from this first read only: tokens that are there but do not open now (the Keystore failed, a
+            // key the provider lacks) are kept with the account's status, and the activation fails (store_error).
+            // restore() and a sign-out's hand-over emit it as ActivationError; activate() throws it after
+            // reactivating the previous account. Tokens that opened and are expired with no refresh token go on to
+            // tokens-missing below, as before.
+            if (ts == null && runCatching { tokens.cache.holds(key) }.getOrDefault(false)) {
+                throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens cannot be read now; try again", code = "store_error")
+            }
             if (ts != null && ts.isExpired(options.refreshSkew, now)) {
                 ts = if (ts.refreshToken != null) tokens.refresh(key) else null
             }
             val account = accounts[key]
             val onActivate = options.onActivate
-            if (ts == null && runCatching { tokens.cache.holds(key) }.getOrDefault(false)) {
-                // The tokens are there but do not open now (the Keystore failed, a key the provider lacks): they and
-                // the account's status are kept, and the activation fails (store_error). restore() and a sign-out's
-                // hand-over emit it as ActivationError; activate() throws it after reactivating the previous account.
-                throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens cannot be read now; try again", code = "store_error")
-            }
             if (ts == null) {
                 runCatching { tokens.delete(key) }
                 setStatus(key, Account.Status.TOKENS_MISSING)
