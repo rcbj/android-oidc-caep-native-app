@@ -75,6 +75,8 @@ internal class CompactJWS(token: String) {
         if (parts.size != 3) throw JOSEError.Invalid("Invalid Compact JWS")
         val h = Base64URL.decode(parts[0]) ?: throw JOSEError.Invalid("Invalid JWS Protected Header")
         header = (try { parseJson(h) } catch (e: Exception) { null }) as? JsonObject ?: throw JOSEError.Invalid("Invalid JWS Protected Header")
+        // A member named twice is refused here, before any provider reads the header.
+        if (hasDuplicateMembers(h.decodeToString())) throw JOSEError.Invalid("Invalid JWS Protected Header")
         payload = Base64URL.decode(parts[1]) ?: throw JOSEError.Invalid("Invalid Compact JWS encoding")
         signature = Base64URL.decode(parts[2]) ?: throw JOSEError.Invalid("Invalid Compact JWS encoding")
         signingInput = "${parts[0]}.${parts[1]}".encodeToByteArray()
@@ -347,6 +349,7 @@ internal suspend fun verifyJWT(token: String, keys: RemoteJWKSet, o: JWTVerifyOp
 
     // Nimbus parses the JWS it verifies; the checks above keep this library's own messages and refusals.
     val parsed = try { JWSObject.parse(token) } catch (e: Exception) { throw JOSEError.Invalid("Invalid JWS Protected Header") }
+    if (parsed.header.algorithm.name != alg) throw JOSEError.Invalid("Invalid JWS Protected Header")
     val candidates = keys.candidates(jws.header)
     val verified = candidates.any { jwk ->
         val key = try { VerificationKey(jwk) } catch (e: JOSEError) { null }

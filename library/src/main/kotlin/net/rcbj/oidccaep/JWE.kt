@@ -515,6 +515,9 @@ internal fun decryptJWE(token: String, keys: List<JWEDecryptionKey>, policy: JWE
     if (parts.size != 5) throw JOSEError.Invalid("Invalid Compact JWE")
     val headerBytes = Base64URL.decode(parts[0]) ?: throw JOSEError.Invalid("Invalid JWE Protected Header")
     val header = (try { parseJson(headerBytes) } catch (e: Exception) { null }) as? JsonObject ?: throw JOSEError.Invalid("Invalid JWE Protected Header")
+    // A member named twice is refused here, before the route is chosen: Integrated HPKE, which Nimbus does not parse,
+    // refuses it like every other alg.
+    if (hasDuplicateMembers(headerBytes.decodeToString())) throw JOSEError.Invalid("Invalid JWE Protected Header")
     val alg = header.string("alg") ?: throw JOSEError.Invalid("JWE header has no alg")
     val enc = header.string("enc")
     if (header["crit"] != null) throw JOSEError.NotSupported("Extension Header Parameter in crit is not recognized")
@@ -559,6 +562,8 @@ internal fun decryptJWE(token: String, keys: List<JWEDecryptionKey>, policy: JWE
             // and continues with a random CEK on a failed unwrap (RFC 7516 section 11.5). A fresh object per key: a
             // JWEObject holds its state.
             val jwe = JWEObject.parse(token)
+            // Nimbus must have read the same alg and enc as this library.
+            if (jwe.header.algorithm.name != alg || jwe.header.encryptionMethod?.name != e) throw decryptionFailed()
             jwe.decrypt(RoutedJWEDecrypter(key, header, jweRandom))
             jwe.payload.toBytes()
         } catch (x: Exception) {

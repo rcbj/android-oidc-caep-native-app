@@ -84,3 +84,81 @@ public fun JsonObject.with(key: String, value: Any?): JsonObject {
 public operator fun JsonObject.plus(other: Map<String, JsonElement>): JsonObject = JsonObject(LinkedHashMap(this).apply { putAll(other) })
 
 public val emptyJsonObject: JsonObject = JsonObject(emptyMap())
+
+/**
+ * Whether the JSON text [text] (already known to parse) has an object with the same member name twice, at any depth.
+ * Names are compared after their escapes are decoded, so `"alg"` and `"\u0061lg"` are the same name. kotlinx keeps the
+ * last of two members silently and Nimbus refuses the text, so a protected header is checked here, before either.
+ */
+internal fun hasDuplicateMembers(text: String): Boolean {
+    var i = 0
+    fun ws() {
+        while (i < text.length && text[i] in " \t\r\n") i++
+    }
+    fun string(): String {
+        val out = StringBuilder()
+        i++ // the opening quote
+        while (text[i] != '"') {
+            if (text[i] == '\\') {
+                i++
+                when (val c = text[i]) {
+                    'u' -> {
+                        out.append(text.substring(i + 1, i + 5).toInt(16).toChar())
+                        i += 4
+                    }
+                    'b' -> out.append('\b')
+                    'f' -> out.append('\u000c')
+                    'n' -> out.append('\n')
+                    'r' -> out.append('\r')
+                    't' -> out.append('\t')
+                    else -> out.append(c)
+                }
+            } else {
+                out.append(text[i])
+            }
+            i++
+        }
+        i++ // the closing quote
+        return out.toString()
+    }
+    fun value(): Boolean {
+        ws()
+        when (text[i]) {
+            '{' -> {
+                i++
+                val names = HashSet<String>()
+                ws()
+                if (text[i] == '}') {
+                    i++
+                    return false
+                }
+                while (true) {
+                    ws()
+                    if (!names.add(string())) return true
+                    ws()
+                    i++ // ':'
+                    if (value()) return true
+                    ws()
+                    if (text[i++] == '}') return false
+                }
+            }
+            '[' -> {
+                i++
+                ws()
+                if (text[i] == ']') {
+                    i++
+                    return false
+                }
+                while (true) {
+                    if (value()) return true
+                    ws()
+                    if (text[i++] == ']') return false
+                }
+            }
+            '"' -> string()
+            else -> while (i < text.length && text[i] !in ",}] \t\r\n") i++
+        }
+        return false
+    }
+    return try { value() } catch (e: IndexOutOfBoundsException) { true } catch (e: NumberFormatException) { true }
+}

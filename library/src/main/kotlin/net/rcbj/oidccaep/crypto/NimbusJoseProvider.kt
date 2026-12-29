@@ -83,6 +83,10 @@ internal object NimbusJoseProvider : JoseProvider {
                 val size = epk.string(c)?.let { net.rcbj.oidccaep.Base64URL.decode(it) }?.size
                 if (size != ec.size) throw JOSEException("epk coordinate size")
             }
+            // apu and apv go into the Concat KDF: canonical base64url only.
+            for (party in listOf("apu", "apv")) {
+                json.string(party)?.let { if (!net.rcbj.oidccaep.Base64URL.isCanonical(it)) throw JOSEException("$party is not base64url") }
+            }
             val ephemeral = (header.ephemeralPublicKey as? ECKey)?.toECPublicKey() ?: throw JOSEException("No EC epk")
             val private = ec.jcaPrivateKey()
             if (!ECChecks.isPointOnCurve(ephemeral, private)) throw JOSEException("epk not on the curve")
