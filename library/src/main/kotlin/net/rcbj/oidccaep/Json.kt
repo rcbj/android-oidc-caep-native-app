@@ -136,7 +136,7 @@ internal fun hasDuplicateMembers(text: String): Boolean {
         i++ // ':'
         return true
     }
-    return try {
+    try {
         while (true) {
             // A value.
             ws()
@@ -171,8 +171,8 @@ internal fun hasDuplicateMembers(text: String): Boolean {
             }
         }
     } catch (e: IndexOutOfBoundsException) {
-        true
+        return true
     } catch (e: NumberFormatException) {
-        true
+        return true
     }
 }
