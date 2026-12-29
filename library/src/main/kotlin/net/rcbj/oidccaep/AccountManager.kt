@@ -552,7 +552,8 @@ public class AccountManager(public val client: OIDCClient, internal val options:
 
     /**
      * Removes the cached tokens of the accounts a security event is about, through the store, when [receiver]
-     * delivers one of [revokingEvents]. Call it for each receiver you start; without it, nothing changes. Your own
+     * delivers one of [revokingEvents], and adds the RISC ones to what the receiver's stream asks for. Call it for
+     * each receiver before you start it; without it, nothing changes. Your own
      * handlers on the receiver still run.
      *
      * - CAEP `session-revoked` (by `sid` when the subject names a session, else every account of the subject) and
@@ -563,6 +564,9 @@ public class AccountManager(public val client: OIDCClient, internal val options:
      */
     public fun attach(receiver: SSFReceiver): SSFReceiver {
         for (type in revokingEvents) receiver.onEvent(type) { event -> revokeFor(event) }
+        // The RISC events it acts on are asked for only here, so a receiver nobody attached asks for what it always
+        // did (a changed default would make every existing receiver re-point its stream). Call attach before start().
+        receiver.requestEvents(revokingEvents.filter { it.startsWith(RISC_EVENT_BASE) })
         return receiver
     }
 
@@ -590,6 +594,8 @@ public class AccountManager(public val client: OIDCClient, internal val options:
 
     public companion object {
         /** The events [attach] removes tokens on. */
+        private const val RISC_EVENT_BASE = "https://schemas.openid.net/secevent/risc/event-type/"
+
         public val revokingEvents: List<String> = listOf(CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
             RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED)
     }

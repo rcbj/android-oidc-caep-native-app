@@ -144,35 +144,59 @@ public class TokenManager(
     private suspend fun performRefresh(key: String): TokenSet {
         val before = get(key) ?: throw OIDCError(OIDCError.Kind.GENERAL, "No tokens cached for $key", code = "no_tokens")
         var sent: String? = null
+        var sentFrom: TokenCache.Entry? = null
         try {
-            return locks.withLock(lockName(key)) { refreshHoldingLock(key, before) { sent = it } }
+            return locks.withLock(lockName(key)) {
+                refreshHoldingLock(key, before) { entry, token ->
+                    sentFrom = entry
+                    sent = token
+                }
+            }
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             val e = OIDCError.wrap(error)
-            if (e.kind == OIDCError.Kind.OAUTH && e.code == "invalid_grant" && sent != null) {
-                // Another process sharing the store may have rotated the refresh token first: its tokens are used.
-                // The store is read once, after a moment for that process to write what the provider gave it.
-                delay(REUSE_SETTLE_MS)
-                val again = runCatching { get(key) }.getOrNull()
-                if (again != null && again.refreshToken != sent) {
-                    serial { scheduleTimer(key, again) }
-                    return again
+            val refused = e.kind == OIDCError.Kind.OAUTH && (e.code == "invalid_grant" || e.code == "invalid_client")
+            // What the store holds now. For invalid_grant, another process sharing the store may have rotated the
+            // refresh token first: the store is read once, after a moment for it to write what the provider gave it,
+            // and its tokens are used.
+            var again: Pair<TokenCache.Entry, TokenSet>? = null
+            if (refused && sent != null) {
+                if (e.code == "invalid_grant") delay(REUSE_SETTLE_MS)
+                again = runCatching { read(key) }.getOrNull()
+                val theirs = again?.second
+                if (e.code == "invalid_grant" && theirs != null && theirs.refreshToken != sent) {
+                    serial { scheduleTimer(key, theirs) }
+                    return theirs
                 }
             }
             events.emit(Event.RefreshError(key, e))
-            if (e.kind == OIDCError.Kind.OAUTH && (e.code == "invalid_grant" || e.code == "invalid_client")) serial { drop(key, Event.Expired(key)) }
+            if (refused) {
+                // Removed only if it is still exactly the entry whose refresh token was refused: a sign-in written
+                // meanwhile stays, and then the key has not expired (no Expired event, so an AccountManager does not
+                // end it). Nothing there any more is expired too.
+                val from = sentFrom
+                val held = again ?: runCatching { read(key) }.getOrNull()
+                serial {
+                    val removed = held == null ||
+                        (from != null && runCatching { cache.removeIfUnchanged(from) }.getOrDefault(false))
+                    if (removed) {
+                        unscheduleNow(key)
+                        events.emit(Event.Expired(key))
+                    }
+                }
+            }
             throw e
         }
     }
 
-    private suspend fun refreshHoldingLock(key: String, before: TokenSet, sending: (String?) -> Unit): TokenSet {
+    private suspend fun refreshHoldingLock(key: String, before: TokenSet, sending: (TokenCache.Entry, String?) -> Unit): TokenSet {
         val (entry, current) = read(key) ?: throw OIDCError(OIDCError.Kind.GENERAL, "Tokens for $key were removed", code = "no_tokens")
         // Another refresh may have finished while this one waited for the lock.
         if (current.accessToken != before.accessToken && !current.isExpired(refreshSkew, now)) {
             serial { scheduleTimer(key, current) }
             return current
         }
-        sending(current.refreshToken)
+        sending(entry, current.refreshToken)
         val next = client.refresh(current)
         // Written back only over exactly what was read: the key may have been deleted (signed out, revoked by a
         // security event, here or in another process) while the request was in flight, and is never resurrected.
@@ -265,6 +289,6 @@ public class TokenManager(
 
     private companion object {
         /** How long a refused refresh waits before it reads the store again (another process's rotation). */
-        const val REUSE_SETTLE_MS = 200L
+        const val REUSE_SETTLE_MS = 250L
     }
 }

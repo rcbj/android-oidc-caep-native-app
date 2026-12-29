@@ -181,9 +181,11 @@ class TokenCacheStoreTests {
         val elsewhere = CacheKeyProvider.of(mapOf("x" to ByteArray(32) { 3 }), "x", ByteArray(32) { 4 })
         assertNull(TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = elsewhere)).get("k"))
         assertNotNull(store.values[slot])
-        // The same index key without the sealing key (fixedKeys shares the index key): the entry does not open, and is deleted.
+        // The same index key without that kid (a rotation, or the in-memory fallback reading what the Keystore key
+        // sealed): no tokens for now, and the entry is KEPT for a provider that has the key.
         assertNull(TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = fixedKeys("app-2"))).get("k"))
-        assertNull(store.values[slot])
+        assertNotNull(store.values[slot])
+        assertEquals(ts.accessToken, tokens.get("k")?.accessToken)
     }
 
     @Test fun testAnEntryThatDoesNotOpenIsNoSessionAndIsDeleted() = runBlocking {
@@ -208,6 +210,56 @@ class TokenCacheStoreTests {
         store.values["k"] = ts.json.jsonBytes()
         assertNull(tokens.get("k"))
         assertNull(store.values["k"])
+    }
+
+    @Test fun testAProviderThatFailsDeletesNothing() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val keys = fixedKeys("a")
+        val store = PlainStore()
+        val tokens = TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
+        tokens.set("k", ts)
+        val slot = CacheSeal.slot(keys, TokenCache.NS_TOKENS, "k")
+        // byId throws (a KMS that is down), or the key cannot be used (a Keystore error at init).
+        val throwing = object : CacheKeyProvider {
+            override fun current() = keys.current()
+            override fun byId(kid: String): javax.crypto.SecretKey? = throw IllegalStateException("provider down")
+            override fun indexKey() = keys.indexKey()
+        }
+        val unusable = object : CacheKeyProvider {
+            override fun current() = keys.current()
+            override fun byId(kid: String): javax.crypto.SecretKey = javax.crypto.spec.SecretKeySpec(ByteArray(5), "AES")
+            override fun indexKey() = keys.indexKey()
+        }
+        for (p in listOf(throwing, unusable)) {
+            assertNull(TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = p)).get("k"))
+            assertNotNull(store.values[slot])
+        }
+        assertEquals(ts.accessToken, tokens.get("k")?.accessToken)
+        // A tag that fails under a key that IS held: deleted.
+        val env = parseJson(store.values[slot]!!) as JsonObject
+        val ct = Base64URL.decode(env.string("ct")!!)!!.also { it[it.size - 1] = (it[it.size - 1].toInt() xor 1).toByte() }
+        store.values[slot] = env.with("ct", Base64URL.encode(ct)).jsonBytes()
+        assertNull(tokens.get("k"))
+        assertNull(store.values[slot])
+    }
+
+    @Test fun testARefusedRefreshKeepsASignInWrittenMeanwhile() = runBlocking {
+        val op = StubOP()
+        op.tokenDelay = 300
+        val client = makeClient(op)
+        val good = client.authorize(StubBrowser(op)).tokenSet
+        val store = MemoryTokenStore()
+        val a = TokenManager(client, store, autoRefresh = false)
+        val b = TokenManager(client, store, autoRefresh = false)
+        a.set("k", good.copy(refreshToken = "unknown"))
+        val refreshing = async(Dispatchers.Default) { runCatching { a.refresh("k") } }
+        kotlinx.coroutines.delay(100)
+        b.set("k", good) // a new sign-in in another process while the refused refresh is in flight
+        val result = refreshing.await()
+        assertEquals("the new sign-in's tokens are used", good.accessToken, result.getOrNull()?.accessToken)
+        assertEquals(good.accessToken, b.get("k")?.accessToken)
     }
 
     @Test fun testIdleAndAbsoluteLifetimesAreCheckedAtRead() = runBlocking {
@@ -435,7 +487,13 @@ class TokenCacheRevocationTests {
         attached.stop()
         assertNull(s.other.get(s.alice))
         assertNotNull(s.other.get(s.bob))
-        assertTrue(RISC.IDENTIFIER_CHANGED in SSFReceiverConfiguration(transmitterIssuer = ISSUER).eventsRequested)
+        // The default stays as it was; only an attached receiver asks for the RISC events, and its stream says so.
+        assertEquals(CAEP.all, SSFReceiverConfiguration(transmitterIssuer = ISSUER).eventsRequested)
+        assertEquals(CAEP.all, plain.eventsRequested)
+        assertTrue(attached.eventsRequested.containsAll(CAEP.all + RISC.IDENTIFIER_CHANGED + RISC.ACCOUNT_PURGED))
+        val created = attached.stream?.string("stream_id")
+        val asked = s.op.stream(created ?: "")?.get("events_requested").stringArrayValue ?: emptyList()
+        assertTrue(asked.toString(), RISC.IDENTIFIER_CHANGED in asked)
     }
 
     @Test fun testRevocationRacingARefreshLeavesNoTokens() = runBlocking {

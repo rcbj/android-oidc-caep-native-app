@@ -297,7 +297,11 @@ public class KeystoreTokenStore(
         }
     }
 
-    override suspend fun set(key: String, value: ByteArray): Unit = withContext(Dispatchers.IO) {
+    override suspend fun set(key: String, value: ByteArray): Unit = casLock.withLock { setUnlocked(key, value) }
+
+    override suspend fun delete(key: String): Unit = casLock.withLock { deleteUnlocked(key) }
+
+    private suspend fun setUnlocked(key: String, value: ByteArray): Unit = withContext(Dispatchers.IO) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         cipher.updateAAD(key.encodeToByteArray())
@@ -307,17 +311,20 @@ public class KeystoreTokenStore(
         }
     }
 
-    override suspend fun delete(key: String): Unit = withContext(Dispatchers.IO) {
+    private suspend fun deleteUnlocked(key: String): Unit = withContext(Dispatchers.IO) {
         prefs.edit().remove(key).commit()
         Unit
     }
 
-    /** Atomic against every other compare-and-set on this file in this process. */
+    /**
+     * Atomic against every other write ([set], [delete], compare-and-set) to this file in this process: one lock per
+     * file, so a sign-in written while a refresh runs is never overwritten by that refresh.
+     */
     override suspend fun compareAndSet(key: String, expected: ByteArray?, next: ByteArray?): Boolean = casLock.withLock {
         val current = get(key)
         try {
             if (!sameBytes(current, expected)) return@withLock false
-            if (next == null) delete(key) else set(key, next)
+            if (next == null) deleteUnlocked(key) else setUnlocked(key, next)
             true
         } finally {
             current?.fill(0)

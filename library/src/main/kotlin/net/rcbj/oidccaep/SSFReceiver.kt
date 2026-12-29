@@ -105,8 +105,8 @@ public data class SSFReceiverConfiguration(
     public val authorization: SSFAuthorization? = null,
     /** Expected SET `aud`. Default: the `aud` in the stream configuration. */
     public val audience: List<String>? = null,
-    /** Default: every CAEP event type, and RISC `identifier-changed` ([AccountManager.attach] acts on it). */
-    public val eventsRequested: List<String> = CAEP.all + RISC.IDENTIFIER_CHANGED,
+    /** Default: every CAEP event type. [AccountManager.attach] adds the RISC events it acts on. */
+    public val eventsRequested: List<String> = CAEP.all,
     /** Use an existing stream instead of creating one. */
     public val streamID: String? = null,
     public val description: String = "android-oidc-caep-native-app receiver",
@@ -196,6 +196,22 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
     private var flushWhenPollEnds = false
 
     private val now: Instant get() = configuration.now()
+
+    /** Event types [AccountManager.attach] asked for besides the configuration's, in the order asked. */
+    private val attachedEvents = LinkedHashSet<String>()
+
+    /** What a stream this receiver creates (or re-points) asks for: the configuration's, then what [requestEvents] added. */
+    public val eventsRequested: List<String>
+        get() = synchronized(attachedEvents) { configuration.eventsRequested + attachedEvents.filter { it !in configuration.eventsRequested } }
+
+    /**
+     * Adds event types to what a stream this receiver creates or re-points asks for ([eventsRequested]). Call it
+     * before [start]; a stream already running keeps its types until [updateStream].
+     */
+    public fun requestEvents(types: Collection<String>): SSFReceiver {
+        synchronized(attachedEvents) { attachedEvents.addAll(types) }
+        return this
+    }
 
     private suspend fun <T> serial(body: suspend () -> T): T = withContext(dispatcher) { body() }
 
@@ -301,7 +317,7 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
                 val existing = listStreams().filter { it.string("stream_id") != null }
                 val reuse = existing.firstOrNull { it.string("description") == configuration.description } ?: existing.firstOrNull() ?: throw e
                 stream = reuse
-                stream = updateStream(jsonObjectOf("delivery" to deliveryRequest, "events_requested" to configuration.eventsRequested))
+                stream = updateStream(jsonObjectOf("delivery" to deliveryRequest, "events_requested" to eventsRequested))
             }
         } else {
             throw OIDCError.ssf("Transmitter has no configuration_endpoint and no streamID was supplied")
@@ -339,7 +355,7 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
 
     /** Creates a stream with this receiver's delivery settings and requested events. */
     public suspend fun createStream(extra: JsonObject = emptyJsonObject): JsonObject = serial {
-        val body = jsonObjectOf("delivery" to deliveryRequest, "events_requested" to configuration.eventsRequested,
+        val body = jsonObjectOf("delivery" to deliveryRequest, "events_requested" to eventsRequested,
             "description" to configuration.description) + extra
         stream = mgmt("POST", endpoint("configuration_endpoint"), body).objectValue
         stream ?: emptyJsonObject

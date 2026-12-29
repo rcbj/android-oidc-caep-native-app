@@ -3,6 +3,8 @@
 
 package net.rcbj.oidccaep
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -220,24 +222,48 @@ public object CacheSeal {
      * entry, another kid, a changed byte, another slot) is null, never an exception. The caller wipes the result.
      */
     @JvmStatic
-    public fun open(provider: CacheKeyProvider?, namespace: String, slot: String, envelope: String?): ByteArray? {
-        if (provider == null || envelope == null || !envelope.startsWith("{")) return null
-        return try {
-            val parsed = parseJson(envelope) as? JsonObject ?: return null
-            if (parsed["v"].longValue != 1L) return null
-            val kid = parsed.string("kid") ?: return null
-            val nonce = parsed.string("nonce")?.let(Base64URL::decode) ?: return null
-            val ct = parsed.string("ct")?.let(Base64URL::decode) ?: return null
-            if (nonce.size != NONCE_BYTES) return null
-            val key = provider.byId(kid) ?: return null
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
-            cipher.updateAAD(aad(namespace, slot, kid))
-            cipher.doFinal(ct)
+    public fun open(provider: CacheKeyProvider?, namespace: String, slot: String, envelope: String?): ByteArray? =
+        (openResult(provider, namespace, slot, envelope) as? Opened)?.plaintext
+
+    /** What [openResult] found. */
+    internal sealed class OpenResult
+    /** The plaintext, which the caller wipes. */
+    internal class Opened(val plaintext: ByteArray) : OpenResult()
+    /**
+     * Not openable NOW, and maybe later: no key for its kid here (a rotation, or the in-memory fallback reading an
+     * entry the Keystore key sealed), or the provider or the Keystore failed. The entry is kept.
+     */
+    internal object Miss : OpenResult()
+    /** Not an envelope, or its tag fails under a key this provider holds: it never opens. The entry is deleted. */
+    internal object Invalid : OpenResult()
+
+    internal fun openResult(provider: CacheKeyProvider?, namespace: String, slot: String, envelope: String?): OpenResult {
+        if (envelope == null || !envelope.startsWith("{")) return Invalid
+        val parsed = try { parseJson(envelope) as? JsonObject } catch (e: Exception) { null } ?: return Invalid
+        if (parsed["v"].longValue != 1L) return Invalid
+        val kid = parsed.string("kid") ?: return Invalid
+        val nonce = parsed.string("nonce")?.let(Base64URL::decode) ?: return Invalid
+        val ct = parsed.string("ct")?.let(Base64URL::decode) ?: return Invalid
+        if (nonce.size != NONCE_BYTES || ct.size < TAG_BITS / 8) return Invalid
+        if (provider == null) return Miss
+        val key = try { provider.byId(kid) } catch (e: Exception) { null } ?: return Miss
+        val cipher = try {
+            Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
+                updateAAD(aad(namespace, slot, kid))
+            }
         } catch (e: Exception) {
-            // Not an envelope that opens here: the caller treats it as no entry and deletes it. Nothing about the
-            // entry is logged.
-            null
+            // The key cannot be used now (a Keystore error, a key invalidated): not proof that the entry is bad.
+            return Miss
+        }
+        return try {
+            Opened(cipher.doFinal(ct))
+        } catch (e: javax.crypto.AEADBadTagException) {
+            // A changed byte, another slot or store, or a key that reuses a kid. Nothing about the entry is logged.
+            Invalid
+        } catch (e: Exception) {
+            // The Keystore failed while decrypting (ProviderException, an IPC error): try again on the next read.
+            Miss
         }
     }
 
@@ -328,25 +354,32 @@ internal class TokenCache(
 
     fun slot(id: String): String = CacheSeal.slot(keys, namespace, id)
 
-    /** The live entry for [id], or null. One that does not open, or has expired, is removed. */
-    suspend fun read(id: String): Entry? {
+    /**
+     * The live entry for [id], or null. One that can never open, or has expired, is removed; one this provider cannot
+     * open now (another kid, a Keystore error) is kept and is no entry for now.
+     *
+     * Every operation runs on [Dispatchers.IO]: the default provider's first use generates or loads Android Keystore
+     * keys (a blocking call, slower still in StrongBox), and each later use is a call into the Keystore, so none of it
+     * may run on the main thread whatever the caller's dispatcher.
+     */
+    suspend fun read(id: String): Entry? = withContext(Dispatchers.IO) {
         val slot = slot(id)
-        val stored = store.get(slot) ?: return null
-        val entry = decode(slot, stored)
+        val stored = store.get(slot) ?: return@withContext null
+        val (entry, keep) = decode(slot, stored)
         val now = nowMs()
         if (entry == null || expired(entry, now)) {
-            runCatching { store.compareAndSet(slot, stored, null) }
+            if (!keep) runCatching { store.compareAndSet(slot, stored, null) }
             entry?.data?.fill(0)
-            return null
+            return@withContext null
         }
         if (idleMs > 0 && entry.lastUsedAt + TOUCH_MS <= now) {
             val next = encode(slot, entry.data, entry.createdAt, now)
             // A lost race is somebody else's newer write: keep what was read.
             if (runCatching { store.compareAndSet(slot, stored, next) }.getOrDefault(false)) {
-                return Entry(slot, next, entry.data, entry.createdAt, now)
+                return@withContext Entry(slot, next, entry.data, entry.createdAt, now)
             }
         }
-        return entry
+        entry
     }
 
     private fun expired(e: Entry, now: Long): Boolean {
@@ -355,19 +388,22 @@ internal class TokenCache(
     }
 
     /** Stores a new entry (a sign-in), replacing whatever the slot held. */
-    suspend fun write(id: String, data: ByteArray) {
+    suspend fun write(id: String, data: ByteArray): Unit = withContext(Dispatchers.IO) {
         val slot = slot(id)
         val now = nowMs()
         store.set(slot, encode(slot, data, now, now))
     }
 
     /** Replaces exactly what was read, keeping its `createdAt`; false when the slot changed or emptied meanwhile. */
-    suspend fun replace(read: Entry, data: ByteArray): Boolean {
+    suspend fun replace(read: Entry, data: ByteArray): Boolean = withContext(Dispatchers.IO) {
         val now = nowMs()
-        return store.compareAndSet(read.slot, read.stored, encode(read.slot, data, if (read.createdAt > 0) read.createdAt else now, now))
+        store.compareAndSet(read.slot, read.stored, encode(read.slot, data, if (read.createdAt > 0) read.createdAt else now, now))
     }
 
-    suspend fun remove(id: String) = store.delete(slot(id))
+    /** Removes exactly what was read; false when the slot changed (a newer write by somebody else stays). */
+    suspend fun removeIfUnchanged(read: Entry): Boolean = withContext(Dispatchers.IO) { store.compareAndSet(read.slot, read.stored, null) }
+
+    suspend fun remove(id: String): Unit = withContext(Dispatchers.IO) { store.delete(slot(id)) }
 
     private fun encode(slot: String, data: ByteArray, createdAt: Long, lastUsedAt: Long): ByteArray {
         val body = jsonObjectOf("createdAt" to createdAt, "lastUsedAt" to lastUsedAt, "data" to Base64URL.encode(data)).jsonBytes()
@@ -386,21 +422,27 @@ internal class TokenCache(
         }
     }
 
-    private fun decode(slot: String, stored: ByteArray): Entry? {
+    /** The entry, or null and whether to keep what the slot holds (true: it may open later). */
+    private fun decode(slot: String, stored: ByteArray): Pair<Entry?, Boolean> {
         val text = stored.decodeToString()
         val body: ByteArray = if (keys != null) {
-            CacheSeal.open(keys, namespace, slot, text) ?: return null
+            when (val r = CacheSeal.openResult(keys, namespace, slot, text)) {
+                is CacheSeal.Opened -> r.plaintext
+                CacheSeal.Miss -> return null to true
+                CacheSeal.Invalid -> return null to false
+            }
         } else {
-            if (CacheSeal.isEnvelope(text)) return null
+            // A sealed entry where there is no key: somebody with the key wrote it. Kept.
+            if (CacheSeal.isEnvelope(text)) return null to true
             stored.copyOf()
         }
         try {
-            val o = parseJson(body) as? JsonObject ?: return null
-            val data = o.string("data")?.let(Base64URL::decode) ?: return null
-            return Entry(slot, stored, data, o["createdAt"].longValue ?: 0, o["lastUsedAt"].longValue ?: 0)
+            val o = parseJson(body) as? JsonObject ?: return null to false
+            val data = o.string("data")?.let(Base64URL::decode) ?: return null to false
+            return Entry(slot, stored, data, o["createdAt"].longValue ?: 0, o["lastUsedAt"].longValue ?: 0) to false
         } catch (e: Exception) {
-            // Authenticated but not an entry this library wrote.
-            return null
+            // Authenticated (or unsealed) but not an entry this library wrote: it never becomes one.
+            return null to false
         } finally {
             body.fill(0)
         }
