@@ -175,11 +175,15 @@ class TokenCacheStoreTests {
         val slot = CacheSeal.slot(keys, TokenCache.NS_TOKENS, "k")
         val env = parseJson(store.values[slot]!!) as JsonObject
         assertEquals("app-1", env.string("kid"))
-        // A second manager with the same keys (another process) reads it; one without them does not, and removes it.
+        // A second manager with the same keys (another process) reads it.
         assertEquals(ts.accessToken, TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get("k")?.accessToken)
-        val other = TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = fixedKeys("app-2")))
-        assertNull(other.get("k"))
-        assertNotNull("a different index key looks in another slot; the entry is untouched", store.values[slot])
+        // Another index key looks in another slot, and leaves the entry alone.
+        val elsewhere = CacheKeyProvider.of(mapOf("x" to ByteArray(32) { 3 }), "x", ByteArray(32) { 4 })
+        assertNull(TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = elsewhere)).get("k"))
+        assertNotNull(store.values[slot])
+        // The same index key without the sealing key (fixedKeys shares the index key): the entry does not open, and is deleted.
+        assertNull(TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = fixedKeys("app-2"))).get("k"))
+        assertNull(store.values[slot])
     }
 
     @Test fun testAnEntryThatDoesNotOpenIsNoSessionAndIsDeleted() = runBlocking {
