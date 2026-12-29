@@ -85,10 +85,15 @@ public operator fun JsonObject.plus(other: Map<String, JsonElement>): JsonObject
 
 public val emptyJsonObject: JsonObject = JsonObject(emptyMap())
 
+/** The deepest nesting a protected header may have; deeper is refused by [hasDuplicateMembers]. */
+internal const val MAX_HEADER_DEPTH: Int = 64
+
 /**
- * Whether the JSON text [text] (already known to parse) has an object with the same member name twice, at any depth.
- * Names are compared after their escapes are decoded, so `"alg"` and `"\u0061lg"` are the same name. kotlinx keeps the
- * last of two members silently and Nimbus refuses the text, so a protected header is checked here, before either.
+ * Whether the JSON text [text] (already known to parse) must be refused as a protected header: an object with the same
+ * member name twice, at any depth, or nesting deeper than [MAX_HEADER_DEPTH]. Names are compared after their escapes
+ * are decoded, so `"alg"` and `"\u0061lg"` are the same name. kotlinx keeps the last of two members silently and
+ * Nimbus refuses the text, so a protected header is checked here, before either. The scan is iterative (an explicit
+ * stack), so no input can exhaust the thread's stack.
  */
 internal fun hasDuplicateMembers(text: String): Boolean {
     var i = 0
@@ -121,44 +126,53 @@ internal fun hasDuplicateMembers(text: String): Boolean {
         i++ // the closing quote
         return out.toString()
     }
-    fun value(): Boolean {
+    // One entry per open container: the member names of an object, or null for an array.
+    val stack = ArrayList<HashSet<String>?>()
+    // Reads a member name and its colon into the object on top; false when the name was already there.
+    fun name(): Boolean {
         ws()
-        when (text[i]) {
-            '{' -> {
-                i++
-                val names = HashSet<String>()
-                ws()
-                if (text[i] == '}') {
-                    i++
-                    return false
-                }
-                while (true) {
-                    ws()
-                    if (!names.add(string())) return true
-                    ws()
-                    i++ // ':'
-                    if (value()) return true
-                    ws()
-                    if (text[i++] == '}') return false
-                }
-            }
-            '[' -> {
-                i++
-                ws()
-                if (text[i] == ']') {
-                    i++
-                    return false
-                }
-                while (true) {
-                    if (value()) return true
-                    ws()
-                    if (text[i++] == ']') return false
-                }
-            }
-            '"' -> string()
-            else -> while (i < text.length && text[i] !in ",}] \t\r\n") i++
-        }
-        return false
+        if (!stack.last()!!.add(string())) return false
+        ws()
+        i++ // ':'
+        return true
     }
-    return try { value() } catch (e: IndexOutOfBoundsException) { true } catch (e: NumberFormatException) { true }
+    return try {
+        while (true) {
+            // A value.
+            ws()
+            when (text[i]) {
+                '{', '[' -> {
+                    if (stack.size >= MAX_HEADER_DEPTH) return true
+                    val isObject = text[i] == '{'
+                    i++
+                    stack.add(if (isObject) HashSet() else null)
+                    ws()
+                    if (text[i] == '}' || text[i] == ']') {
+                        i++
+                        stack.removeAt(stack.size - 1)
+                    } else {
+                        if (isObject && !name()) return true
+                        continue
+                    }
+                }
+                '"' -> string()
+                else -> while (i < text.length && text[i] !in ",}] \t\r\n") i++
+            }
+            // After a value: close containers until one continues, or the text ends.
+            while (true) {
+                if (stack.isEmpty()) return false
+                ws()
+                val c = text[i++]
+                if (c == ',') {
+                    if (stack.last() != null && !name()) return true
+                    break
+                }
+                stack.removeAt(stack.size - 1) // '}' or ']'
+            }
+        }
+    } catch (e: IndexOutOfBoundsException) {
+        true
+    } catch (e: NumberFormatException) {
+        true
+    }
 }
