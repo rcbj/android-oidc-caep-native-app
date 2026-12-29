@@ -43,7 +43,10 @@ dependencies {
     api(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.browser)
-    // ML-DSA, SLH-DSA, Ed25519/Ed448 and secp256k1 verification (lightweight API only, never a JCA provider).
+    // JWS and JWE for RSA, ECDSA on the NIST curves, RSA-OAEP-256, ECDH-ES and every content encryption
+    // (src/main/kotlin/net/rcbj/oidccaep/crypto/AlgorithmTable.kt). No Tink: EdDSA and X25519 stay on Bouncy Castle.
+    implementation(libs.nimbus.jose.jwt)
+    // ML-DSA, SLH-DSA, composites, Ed25519/Ed448, secp256k1, ML-KEM and HPKE (lightweight API only, never a JCA provider).
     implementation(libs.bouncycastle.bcprov)
 
     testImplementation(libs.junit)

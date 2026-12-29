@@ -6,31 +6,32 @@ package net.rcbj.oidccaep
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import com.nimbusds.jose.JWSAlgorithm
+import com.nimbusds.jose.JWSHeader
+import com.nimbusds.jose.JWSObject
 import kotlinx.serialization.json.JsonObject
+import net.rcbj.oidccaep.crypto.AlgorithmTable
+import net.rcbj.oidccaep.crypto.RoutedJWSVerifierFactory
 import java.math.BigInteger
 import java.net.URI
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
-import java.security.PublicKey
-import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
-import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
-import java.security.spec.PSSParameterSpec
 import java.security.spec.RSAPublicKeySpec
 import java.time.Instant
 
 /**
  * Asymmetric JWS algorithms this library can verify. A public client has no secret, so HS* is not among them.
  *
- * RSA (PKCS #1 v1.5, PSS) and ECDSA P-256/384/521 use the platform's JCA. EdDSA (Ed25519 and Ed448; the key's `crv`
+ * RSA (PKCS #1 v1.5, PSS) and ECDSA P-256/384/521 are verified by Nimbus JOSE+JWT on the platform's JCA. EdDSA (Ed25519 and Ed448; the key's `crv`
  * decides, RFC 8037), ES256K (RFC 8812), ML-DSA (FIPS 204, RFC 9964), SLH-DSA (FIPS 205) and the composite ML-DSA
  * algorithms of draft-ietf-jose-pq-composite-sigs (-07, both ECDSA encodings, and the -03 ML-DSA-65-Ed25519 and
  * ML-DSA-87-Ed448) use BouncyCastle's lightweight API. `Ed25519` is RFC 9864's fully specified name: an Ed25519 key only.
@@ -74,6 +75,8 @@ internal class CompactJWS(token: String) {
         if (parts.size != 3) throw JOSEError.Invalid("Invalid Compact JWS")
         val h = Base64URL.decode(parts[0]) ?: throw JOSEError.Invalid("Invalid JWS Protected Header")
         header = (try { parseJson(h) } catch (e: Exception) { null }) as? JsonObject ?: throw JOSEError.Invalid("Invalid JWS Protected Header")
+        // A member named twice is refused here, before any provider reads the header.
+        if (hasDuplicateMembers(h.decodeToString())) throw JOSEError.Invalid("Invalid JWS Protected Header")
         payload = Base64URL.decode(parts[1]) ?: throw JOSEError.Invalid("Invalid Compact JWS encoding")
         signature = Base64URL.decode(parts[2]) ?: throw JOSEError.Invalid("Invalid Compact JWS encoding")
         signingInput = "${parts[0]}.${parts[1]}".encodeToByteArray()
@@ -101,14 +104,13 @@ private val curves = mapOf("P-256" to ("secp256r1" to 32), "P-384" to ("secp384r
 internal fun ecParameters(curveName: String): ECParameterSpec =
     AlgorithmParameters.getInstance("EC").apply { init(ECGenParameterSpec(curveName)) }.getParameterSpec(ECParameterSpec::class.java)
 
-/** A public key from a JWK (RFC 7517), ready to verify signatures. */
-internal class VerificationKey(jwk: JsonObject) {
-    /** The platform key (RSA, ECDSA P-256/384/521); null for the keys verified with BouncyCastle. */
-    private val key: PublicKey?
-    /** The raw public key of an OKP or AKP JWK (`x` or `pub`). */
-    private val raw: ByteArray?
-    /** The secp256k1 point of an ES256K key. */
-    private val k1: org.bouncycastle.crypto.params.ECPublicKeyParameters?
+/**
+ * A public key from a JWK (RFC 7517), ready to verify signatures. The checks on the JWK are this library's policy and
+ * run first, whatever the provider: a supported `kty` and curve, an RSA modulus of 2048 bits or more, coordinates of the
+ * curve's size on the curve, an AKP key's `alg`. The signature is then verified by the provider [AlgorithmTable] names
+ * for the algorithm, through Nimbus's [com.nimbusds.jose.JWSVerifier] interface ([RoutedJWSVerifierFactory]).
+ */
+internal class VerificationKey(private val jwk: JsonObject) {
     private val kty: String
     private val crv: String?
     /** An AKP key's `alg`, which binds it to one algorithm (RFC 9964 section 3). */
@@ -122,10 +124,8 @@ internal class VerificationKey(jwk: JsonObject) {
         }
         kty = jwk.string("kty") ?: throw JOSEError.NotSupported("Unsupported key type (none)")
         crv = jwk.string("crv")
-        var raw: ByteArray? = null
-        var k1: org.bouncycastle.crypto.params.ECPublicKeyParameters? = null
         var akpAlg: String? = null
-        key = when (kty) {
+        when (kty) {
             "RSA" -> {
                 val n = BigInteger(1, bytes("n"))
                 val e = BigInteger(1, bytes("e"))
@@ -139,8 +139,7 @@ internal class VerificationKey(jwk: JsonObject) {
                 val y = bytes("y")
                 if (crv == "secp256k1") {
                     if (x.size != 32 || y.size != 32) throw JOSEError.Invalid("Invalid EC public key")
-                    k1 = BCCurve.SECP256K1.point(byteArrayOf(0x04) + x + y) ?: throw JOSEError.Invalid("Invalid EC public key")
-                    null
+                    BCCurve.SECP256K1.point(byteArrayOf(0x04) + x + y) ?: throw JOSEError.Invalid("Invalid EC public key")
                 } else {
                     val (name, size) = curves[crv] ?: throw JOSEError.NotSupported("Unsupported EC curve ${crv ?: "(none)"}")
                     if (x.size != size || y.size != size) throw JOSEError.Invalid("Invalid EC public key")
@@ -157,84 +156,52 @@ internal class VerificationKey(jwk: JsonObject) {
                     "Ed448" -> 57
                     else -> throw JOSEError.NotSupported("Unsupported OKP curve ${crv ?: "(none)"}")
                 }
-                raw = bytes("x")
-                if (raw.size != size) throw JOSEError.Invalid("Invalid $crv public key")
-                null
+                if (bytes("x").size != size) throw JOSEError.Invalid("Invalid $crv public key")
             }
             "AKP" -> {
                 val alg = jwk.string("alg")
                 if (alg == null || alg !in akpAlgorithms) throw JOSEError.NotSupported("Unsupported AKP key algorithm ${alg ?: "(none)"}")
                 akpAlg = alg
-                raw = bytes("pub")
-                null
+                bytes("pub")
             }
             else -> throw JOSEError.NotSupported("Unsupported key type $kty")
         }
-        this.raw = raw
-        this.k1 = k1
         this.akpAlg = akpAlg
+    }
+
+    /** Whether this key's type, curve or AKP `alg` is the one [alg] needs. A key that does not fit never verifies. */
+    private fun fits(alg: String): Boolean = when {
+        kty == "RSA" -> alg in setOf("RS256", "RS384", "RS512", "PS256", "PS384", "PS512")
+        kty == "EC" -> (alg == "ES256" && crv == "P-256") || (alg == "ES384" && crv == "P-384") ||
+            (alg == "ES512" && crv == "P-521") || (alg == "ES256K" && crv == "secp256k1")
+        kty == "OKP" -> alg == "EdDSA" || (alg == "Ed25519" && crv == "Ed25519")
+        kty == "AKP" -> alg == akpAlg
+        else -> false
     }
 
     /** Verifies [signature] over [input] with [alg]. A key of the wrong type, curve or algorithm for [alg] fails. */
     fun verify(alg: String, signature: ByteArray, input: ByteArray): Boolean = try {
-        when {
-            kty == "RSA" && alg in setOf("RS256", "RS384", "RS512") ->
-                Signature.getInstance("SHA${alg.takeLast(3)}withRSA").run { initVerify(key); update(input); verify(signature) }
-            kty == "RSA" && alg in setOf("PS256", "PS384", "PS512") -> pss(alg.takeLast(3)).run { initVerify(key); update(input); verify(signature) }
-            kty == "EC" && alg == "ES256" && crv == "P-256" -> ecdsa("SHA256withECDSA", signature, 32, input)
-            kty == "EC" && alg == "ES384" && crv == "P-384" -> ecdsa("SHA384withECDSA", signature, 48, input)
-            kty == "EC" && alg == "ES512" && crv == "P-521" -> ecdsa("SHA512withECDSA", signature, 66, input)
-            kty == "EC" && alg == "ES256K" && crv == "secp256k1" && k1 != null -> signature.size == 64 &&
-                ecdsaVerify(k1, org.bouncycastle.crypto.digests.SHA256Digest(), input,
-                    BigInteger(1, signature.copyOfRange(0, 32)), BigInteger(1, signature.copyOfRange(32, 64)))
-            // EdDSA (RFC 8037): the key's crv names the curve. Ed25519 (RFC 9864) is that curve alone.
-            kty == "OKP" && alg == "EdDSA" -> eddsaVerify(crv!!, raw!!, input, signature)
-            kty == "OKP" && alg == "Ed25519" && crv == "Ed25519" -> eddsaVerify("Ed25519", raw!!, input, signature)
-            kty == "AKP" && alg == akpAlg -> {
-                val pub = raw!!
-                mldsaOf(alg)?.let { mldsaVerify(it, pub, input, signature) }
-                    ?: Composite.of(alg)?.verify(pub, input, signature)
-                    ?: slhdsaVerify(alg, pub, input, signature)
-            }
-            else -> false
-        }
+        val header = JWSHeader(JWSAlgorithm.parse(alg))
+        fits(alg) && verifier(header).verify(header, input, com.nimbusds.jose.util.Base64URL.encode(signature))
     } catch (e: Exception) {
         false
     }
 
-    private fun ecdsa(name: String, signature: ByteArray, size: Int, input: ByteArray): Boolean {
-        if (signature.size != 2 * size) return false
-        return Signature.getInstance(name).run { initVerify(key); update(input); verify(rawToDer(signature)) }
-    }
-}
-
-/** An RSASSA-PSS verifier or signer for SHA-256/384/512, with MGF1 over the same hash and a salt of the hash's size. */
-internal fun pss(bits: String): Signature {
-    val hash = "SHA-$bits"
-    val spec = PSSParameterSpec(hash, "MGF1", MGF1ParameterSpec(hash), bits.toInt() / 8, 1)
-    return try {
-        Signature.getInstance("RSASSA-PSS").apply { setParameter(spec) }
+    /** Verifies a JWS Nimbus parsed, over its own signing input. */
+    fun verify(jws: JWSObject): Boolean = try {
+        // Nimbus's Base64URL ignores a last character's unused bits (and characters outside the alphabet): every
+        // segment it parsed must be canonical base64url, whichever provider verifies.
+        jws.parsedParts.all { Base64URL.isCanonical(it.toString()) } &&
+            fits(jws.header.algorithm.name) && jws.verify(verifier(jws.header))
     } catch (e: Exception) {
-        // Android's Conscrypt names it by digest.
-        Signature.getInstance("SHA${bits}withRSA/PSS")
+        false
     }
-}
 
-/** JWS ECDSA `r || s` to the DER `SEQUENCE { INTEGER r, INTEGER s }` the platform verifies. */
-internal fun rawToDer(raw: ByteArray): ByteArray {
-    val half = raw.size / 2
-    fun integer(bytes: ByteArray): ByteArray {
-        val v = BigInteger(1, bytes).toByteArray() // minimal, with a leading 0 when the high bit is set
-        return byteArrayOf(0x02) + derLength(v.size) + v
+    private fun verifier(header: JWSHeader): com.nimbusds.jose.JWSVerifier {
+        val alg = header.algorithm.name
+        val provider = AlgorithmTable.jws(alg) ?: throw JOSEError.NotSupported("Unsupported JWS algorithm $alg")
+        return RoutedJWSVerifierFactory.createJWSVerifier(header, AlgorithmTable.jose(provider).publicKey(jwk, alg))
     }
-    val body = integer(raw.copyOfRange(0, half)) + integer(raw.copyOfRange(half, raw.size))
-    return byteArrayOf(0x30) + derLength(body.size) + body
-}
-
-private fun derLength(n: Int): ByteArray = when {
-    n < 0x80 -> byteArrayOf(n.toByte())
-    n < 0x100 -> byteArrayOf(0x81.toByte(), n.toByte())
-    else -> byteArrayOf(0x82.toByte(), (n shr 8).toByte(), n.toByte())
 }
 
 /** A DER ECDSA signature to JWS `r || s`, each [size] bytes. */
@@ -380,10 +347,13 @@ internal suspend fun verifyJWT(token: String, keys: RemoteJWKSet, o: JWTVerifyOp
     if (jws.header["crit"] != null) throw JOSEError.NotSupported("Extension Header Parameter in crit is not recognized")
     if (jws.header["b64"] != null) throw JOSEError.NotSupported("b64 is not supported")
 
+    // Nimbus parses the JWS it verifies; the checks above keep this library's own messages and refusals.
+    val parsed = try { JWSObject.parse(token) } catch (e: Exception) { throw JOSEError.Invalid("Invalid JWS Protected Header") }
+    if (parsed.header.algorithm.name != alg) throw JOSEError.Invalid("Invalid JWS Protected Header")
     val candidates = keys.candidates(jws.header)
     val verified = candidates.any { jwk ->
         val key = try { VerificationKey(jwk) } catch (e: JOSEError) { null }
-        key?.verify(alg, jws.signature, jws.signingInput) == true
+        key?.verify(parsed) == true
     }
     if (!verified) throw JOSEError.SignatureFailed()
 
@@ -461,10 +431,8 @@ public class SoftwareECSigner private constructor(override val alg: String, priv
     /** The private key, PKCS #8 encoded, for a store that keeps it. */
     public val pkcs8PrivateKey: ByteArray get() = privateKey.encoded
 
-    override fun sign(data: ByteArray): ByteArray {
-        val der = Signature.getInstance("SHA${alg.takeLast(3)}withECDSA").run { initSign(privateKey); update(data); sign() }
-        return derToRaw(der, size)
-    }
+    override fun sign(data: ByteArray): ByteArray =
+        AlgorithmTable.jose(AlgorithmTable.jws(alg)!!).sign(alg, privateKey, data)
 
     public companion object {
         private val ecSizes = mapOf("ES256" to ("P-256" to 32), "ES384" to ("P-384" to 48), "ES512" to ("P-521" to 66))

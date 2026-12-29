@@ -22,12 +22,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 public object Base64URL {
     public fun encode(data: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(data)
 
-    /** Decodes base64url. Padding, whitespace and the standard alphabet's `+` and `/` are refused. */
+    /**
+     * Decodes base64url strictly: padding, whitespace and the standard alphabet's `+` and `/` are refused, and so is a
+     * last character whose unused bits are not zero (RFC 4648 section 3.5), so each octet string has exactly one
+     * encoding. `java.util.Base64`, `android.util.Base64` and Nimbus's `Base64URL` all ignore those bits.
+     */
     public fun decode(string: String): ByteArray? {
         if (!string.all { it.code < 128 && (it.isLetterOrDigit() || it == '-' || it == '_') }) return null
         if (string.length % 4 == 1) return null
-        return try { Base64.getUrlDecoder().decode(string) } catch (e: IllegalArgumentException) { null }
+        val data = try { Base64.getUrlDecoder().decode(string) } catch (e: IllegalArgumentException) { return null }
+        return if (encode(data) == string) data else null
     }
+
+    /** Whether [string] is canonical base64url (see [decode]). */
+    internal fun isCanonical(string: String): Boolean = decode(string) != null
 }
 
 private val secureRandom = SecureRandom()

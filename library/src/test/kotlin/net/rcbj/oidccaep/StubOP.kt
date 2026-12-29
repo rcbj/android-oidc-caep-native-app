@@ -53,6 +53,8 @@ class StubOP : HttpTransport {
     @Volatile var dpopNonce = "nonce-1"
     @Volatile var authorizeError: String? = null
     @Volatile var mutateIDToken: ((MutableMap<String, JsonElement>) -> Unit)? = null
+    /** Rewrites the text of the authorization code grant's token response (for input a JsonObject cannot carry). */
+    @Volatile var rawTokenResponse: ((String) -> String)? = null
     @Volatile var refreshIDToken = true
     @Volatile var userinfoSub: String? = null
     /** Encrypts each issued ID token (the signed JWS goes in, a JWE comes out). */
@@ -252,7 +254,11 @@ class StubOP : HttpTransport {
                             return oauthError("invalid_grant")
                         }
                         if (issued.jkt != null && issued.jkt != jkt) return oauthError("invalid_dpop_proof")
-                        return json(issueTokens(issued.sub, issued.nonce, jkt, issued.scope, true))
+                        val tokens = issueTokens(issued.sub, issued.nonce, jkt, issued.scope, true)
+                        rawTokenResponse?.let { edit ->
+                            return HttpResponse(url, 200, mapOf("content-type" to "application/json"), edit(tokens.jsonString()).encodeToByteArray())
+                        }
+                        return json(tokens)
                     }
                     "refresh_token" -> {
                         refreshRequests += 1
