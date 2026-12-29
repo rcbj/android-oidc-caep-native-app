@@ -306,6 +306,8 @@ public class AccountManager(public val client: OIDCClient, internal val options:
                 claims = JsonObject(claims.filterKeys { it in profileClaims }), status = Account.Status.SIGNED_IN, lastUsedAt = now,
                 endedReason = null, changedAt = null)
             accounts[key] = account
+            // A sign-in after a security event: the person signed in again, so the event's outcome no longer applies.
+            pendingOutcomes.remove(key)
             tokens.set(key, tokenSet, schedule = false)
             persist()
             events.emit(if (added) Event.Added(account) else Event.Updated(account))
@@ -528,6 +530,9 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     /** The stored list could not be opened at restore: it is not written over until it opens. */
     @Volatile private var listUnreadable = false
 
+    /** Security events' outcomes for accounts (by key) while the list did not open: reason and status. */
+    private val pendingOutcomes = HashMap<String, Pair<String?, Account.Status>>()
+
     /**
      * Writes the account list. The snapshot is taken under the lock, so the last write is the latest list. While the
      * stored list does not open, nothing is written: the accounts it holds would be lost. Once it opens, the accounts
@@ -542,6 +547,14 @@ public class AccountManager(public val client: OIDCClient, internal val options:
                         stored["accounts"].arrayValue?.forEach { item ->
                             item.objectValue?.let(Account::fromJson)?.let { if (!accounts.containsKey(it.key)) accounts[it.key] = it }
                         }
+                        // What security events decided while the list could not be read.
+                        for ((key, outcome) in pendingOutcomes) {
+                            val a = accounts[key] ?: continue
+                            if (a.status != Account.Status.SIGNED_IN && a.status != Account.Status.TOKENS_MISSING) continue
+                            setStatus(key, outcome.second)
+                            outcome.first?.let { reason -> accounts[key] = accounts[key]!!.copy(endedReason = reason) }
+                        }
+                        pendingOutcomes.clear()
                     }
                 }
                 listUnreadable = false
@@ -585,22 +598,54 @@ public class AccountManager(public val client: OIDCClient, internal val options:
      *   `tokens-missing`, so the next use signs in again ([resume]) and gets tokens with the new claims.
      */
     public fun attach(receiver: SSFReceiver): SSFReceiver {
-        for (type in revokingEvents) receiver.onEvent(type) { event -> revokeFor(event) }
         // The RISC events it acts on are asked for only here, so a receiver nobody attached asks for what it always
-        // did (a changed default would make every existing receiver re-point its stream). Call attach before start().
+        // did (a changed default would make every existing receiver re-point its stream). Call attach before start():
+        // requestEvents refuses afterwards, before any handler is registered.
         receiver.requestEvents(revokingEvents.filter { it.startsWith(RISC_EVENT_BASE) })
+        for (type in revokingEvents) receiver.onEvent(type) { event -> revokeFor(event) }
         return receiver
     }
 
     /** What [attach] acts on for one event. Returns the keys of the accounts whose tokens were removed. */
     internal suspend fun revokeFor(event: SecurityEvent): List<String> {
         val subject = event.subject ?: return emptyList()
+        if (listUnreadable) return revokeWhileUnreadable(event, subject)
         val affected = accountsForSubject(subject).filter { it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING }
         val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
         for (a in affected) {
             if (event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE) dropTokens(a.key) else end(a.key, reason)
         }
         return affected.map { it.key }
+    }
+
+    /**
+     * The account list did not open, so the accounts an event names are not known here. An `iss_sub` subject (alone,
+     * or as a complex subject's `user`) still names its account key: its tokens are removed now, and its status is
+     * applied when the list opens ([persist]). Any other subject cannot be matched without the list: the handler
+     * throws, so the SET is not acknowledged and the transmitter sends it again.
+     */
+    private suspend fun revokeWhileUnreadable(event: SecurityEvent, subject: JsonObject): List<String> {
+        val issSub = if (subject.string("format") == "complex") subject["user"].objectValue else subject
+        val iss = issSub?.string("iss")
+        val sub = issSub?.string("sub")
+        if (issSub?.string("format") != "iss_sub" || iss.isNullOrEmpty() || sub.isNullOrEmpty()) {
+            throw OIDCError(OIDCError.Kind.GENERAL, "The account list cannot be read yet; the event is left for redelivery", code = "store_error")
+        }
+        val key = accountKey(iss, sub)
+        val tokensOnly = event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE
+        runCatching { tokens.delete(key) }
+        serial {
+            val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
+            // A stronger outcome is never replaced by a weaker one: ended stays ended.
+            if (!tokensOnly || pendingOutcomes[key] == null) pendingOutcomes[key] = if (tokensOnly) null to Account.Status.TOKENS_MISSING else reason to Account.Status.ENDED
+            accounts[key]?.let { a ->
+                if (a.status == Account.Status.SIGNED_IN || a.status == Account.Status.TOKENS_MISSING) {
+                    setStatus(key, pendingOutcomes[key]!!.second)
+                    if (!tokensOnly) accounts[key] = accounts[key]!!.copy(endedReason = reason)
+                }
+            }
+        }
+        return listOf(key)
     }
 
     /** The account's tokens are removed (not revoked); it is listed as `tokens-missing`. */

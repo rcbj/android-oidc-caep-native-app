@@ -63,6 +63,10 @@ class StubOP : HttpTransport {
     @Volatile var tokenDelay: Long = 0
     /** Like iya-sts's ssf.maxStreams: a create past it is refused with 403 access_denied. */
     @Volatile var maxStreams = 25
+    /** A stream GET answers without `events_requested`. */
+    @Volatile var omitEventsRequested = false
+    /** A stream PATCH is refused (500). */
+    @Volatile var refusePatch = false
 
     // What happened.
     var tokenRequests = 0; private set
@@ -294,11 +298,12 @@ class StubOP : HttpTransport {
                 authorizedGrant(request) ?: return oauthError("invalid_token", 401)
                 query.get("stream_id")?.let { id ->
                     val s = streams[id] ?: return oauthError("not_found", 404)
-                    return json(s)
+                    return json(if (omitEventsRequested) s.with("events_requested", null) else s)
                 }
                 return json(JsonArray(streams.values.toList()))
             }
             "PATCH" to "/ssf/streams" -> {
+                if (refusePatch) return oauthError("server_error", 500)
                 val id = body.string("stream_id")
                 val s = id?.let { streams[it] } ?: return oauthError("not_found", 404)
                 val merged = s + body

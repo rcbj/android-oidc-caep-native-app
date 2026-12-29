@@ -543,6 +543,92 @@ class TokenCacheRevocationTests {
         assertEquals(listOf(accountKey(ISSUER, "user-1")), third.list().map { it.key })
     }
 
+    /** Keys that can be made unavailable, like a Keystore that fails for a while. */
+    private class FlakyKeys(private val inner: CacheKeyProvider) : CacheKeyProvider {
+        @Volatile var down = false
+        override fun current() = inner.current()
+        override fun byId(kid: String): javax.crypto.SecretKey? = if (down) throw IllegalStateException("keystore busy") else inner.byId(kid)
+        override fun indexKey() = inner.indexKey()
+    }
+
+    private fun managerOver(store: TokenStore, keys: CacheKeyProvider, op: StubOP) = runBlocking {
+        AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys)))
+    }
+
+    @Test fun testAnAccountEndedWhileTheListWasUnreadableStaysEnded() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val keys = FlakyKeys(fixedKeys("a"))
+        val first = managerOver(store, keys, op).restore()
+        val alice = first.signIn(StubBrowser(op)).account.key
+        first.close()
+        keys.down = true
+        val second = managerOver(store, keys, op).restore()
+        assertTrue(second.list().isEmpty())
+        // Revoked while the list cannot be read: the tokens go now, by the subject's account key.
+        assertEquals(listOf(alice), second.revokeFor(event(CAEP.SESSION_REVOKED, Subject.issSub(ISSUER, "user-1"))))
+        keys.down = false
+        assertNull(TokenManager(second.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
+        // A subject the list is needed for is not applied, so the SET is redelivered.
+        keys.down = true
+        assertThrowsCode("store_error") { second.revokeFor(event(CAEP.SESSION_REVOKED, Subject.email("alice@example.test"))) }
+        keys.down = false
+        // The list opens (on the next write): alice is merged in, ended, and a third manager sees that.
+        op.sub = "user-2"
+        val bob = second.addAccount(StubBrowser(op)).account.key
+        assertEquals(Account.Status.ENDED, second.get(alice)?.status)
+        second.close()
+        val third = managerOver(store, keys, op).restore()
+        assertEquals(Account.Status.ENDED, third.get(alice)?.status)
+        // An account added while the list was unreadable is written once it opens.
+        assertEquals(Account.Status.SIGNED_IN, third.get(bob)?.status)
+    }
+
+    @Test fun testARefusedAttachLeavesNoHandlers() = runBlocking {
+        val s = setUp()
+        val active = s.accounts.getTokenSet()
+        val r = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer = ISSUER, authorization = SSFAuthorization.oidc(s.accounts.client) { active },
+            pollInterval = 3600.0, transport = s.op, onEventReceived = null))
+        r.start()
+        try {
+            s.accounts.attach(r)
+            fail("attach after start() must throw")
+        } catch (e: IllegalStateException) {
+            // Expected.
+        }
+        s.op.queueSET(CAEP.SESSION_REVOKED, subId = Subject.issSub(ISSUER, "user-1"))
+        r.poll()
+        r.stop()
+        assertNotNull("no handler of the refused attach ran", s.other.get(s.alice))
+    }
+
+    @Test fun testAKnownStreamWithoutEventsOrARefusedUpdateIsUsedAsItIs() = runBlocking {
+        val s = setUp()
+        val active = s.accounts.getTokenSet()
+        fun receiver(id: String? = null) = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer = ISSUER,
+            authorization = SSFAuthorization.oidc(s.accounts.client) { active }, streamID = id, pollInterval = 3600.0,
+            transport = s.op, onEventReceived = null))
+        val first = receiver()
+        first.start()
+        val id = first.stream?.string("stream_id")!!
+        first.stop()
+        // The GET says nothing about events_requested: no PATCH.
+        s.op.omitEventsRequested = true
+        val quiet = s.accounts.attach(receiver(id))
+        quiet.start()
+        quiet.stop()
+        assertFalse(RISC.ACCOUNT_PURGED in (s.op.stream(id)?.get("events_requested").stringArrayValue ?: emptyList()))
+        // The PATCH is refused: logged, and the stream is used as it was.
+        s.op.omitEventsRequested = false
+        s.op.refusePatch = true
+        val refused = s.accounts.attach(receiver(id))
+        assertEquals(id, refused.start().string("stream_id"))
+        s.op.queueSET(RISC.ACCOUNT_PURGED, subId = Subject.issSub(ISSUER, "user-1"))
+        refused.poll()
+        refused.stop()
+        assertNull("the stream still delivers to the attached handlers", s.other.get(s.alice))
+    }
+
     @Test fun testRevocationRacingARefreshLeavesNoTokens() = runBlocking {
         val s = setUp()
         s.op.tokenDelay = 300

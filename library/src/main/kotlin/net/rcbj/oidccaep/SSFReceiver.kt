@@ -312,10 +312,18 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
             stream = getStream(id)
             // An existing stream asks for what it was created with. The events requestEvents added are added to it
             // when it lacks any; nothing else about it changes (a stream nobody attached to is never re-pointed).
+            // A stream whose configuration does not say what it asks for is left as it is; a refused update is
+            // logged and the stream used as it was.
             val added = synchronized(attachedEvents) { attachedEvents.toList() }
-            val has = stream?.get("events_requested").stringArrayValue ?: emptyList()
-            if (added.any { it !in has }) {
-                stream = updateStream(jsonObjectOf("events_requested" to has + added.filter { it !in has }))
+            val has = stream?.get("events_requested").stringArrayValue
+            if (has != null && added.any { it !in has }) {
+                val current = stream
+                try {
+                    stream = updateStream(jsonObjectOf("events_requested" to has + added.filter { it !in has }))
+                } catch (e: OIDCError) {
+                    stream = current
+                    OIDCLog.log(OIDCLog.Level.WARNING, "SSFReceiver: could not add the requested event types to stream $id (${e.code ?: e.message}); it is used as it is")
+                }
             }
         } else if (metadata?.get("configuration_endpoint") != null) {
             try {
