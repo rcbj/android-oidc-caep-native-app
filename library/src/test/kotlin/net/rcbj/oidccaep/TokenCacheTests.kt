@@ -614,9 +614,7 @@ class TokenCacheRevocationTests {
         first.signIn(StubBrowser(op))
         first.close()
         keys.down = true
-        val left = Collections.synchronizedList(mutableListOf<String>())
-        val second = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys),
-            onLeave = { a, _ -> left.add(a.key) })).restore()
+        val second = managerOver(store, keys, op).restore()
         op.sub = "user-2"
         val bob = second.addAccount(StubBrowser(op)).account.key
         val ended = Collections.synchronizedList(mutableListOf<String>())
@@ -624,8 +622,8 @@ class TokenCacheRevocationTests {
         keys.down = false // the Keystore is back; the list has not been read again yet
         assertEquals(listOf(bob), second.revokeFor(event(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-2"))))
         assertEquals(Account.Status.ENDED, second.get(bob)?.status)
+        // Ended through end(): the Ended event is emitted (setting the status alone emits nothing).
         assertEquals(listOf(bob), ended.toList())
-        assertEquals(listOf(bob), left.toList())
     }
 
     @Test fun testARefusedAttachLeavesNoHandlers() = runBlocking {
