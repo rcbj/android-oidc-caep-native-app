@@ -346,6 +346,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             }
             val account = accounts[key]
             val onActivate = options.onActivate
+            if (ts == null && runCatching { tokens.cache.holds(key) }.getOrDefault(false)) {
+                // The tokens are there but do not open now (the Keystore failed, a key the provider lacks): they and
+                // the account's status are kept, and the activation fails (store_error). restore() and a sign-out's
+                // hand-over emit it as ActivationError; activate() throws it after reactivating the previous account.
+                throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens cannot be read now; try again", code = "store_error")
+            }
             if (ts == null) {
                 runCatching { tokens.delete(key) }
                 setStatus(key, Account.Status.TOKENS_MISSING)
@@ -614,13 +620,25 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     internal suspend fun revokeFor(event: SecurityEvent): List<String> {
         val subject = event.subject ?: return emptyList()
         if (listUnreadable) return revokeWhileUnreadable(event, subject)
-        val affected = accountsForSubject(subject).filter { it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING }
+        // An account already ended whose tokens are still there (a removal that failed on an earlier delivery) is
+        // affected too: this delivery removes them.
+        val affected = accountsForSubject(subject).filter {
+            it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING || tokensHeld(it.key)
+        }
         val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
         for (a in affected) {
             if (event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE) dropTokens(a.key) else end(a.key, reason)
+            runCatching { tokens.delete(a.key) }
+        }
+        // The tokens must be gone: a removal that failed leaves the SET unacknowledged, for redelivery.
+        if (affected.any { tokensHeld(it.key) }) {
+            throw OIDCError(OIDCError.Kind.GENERAL, "An account's tokens could not be removed; the event is left for redelivery", code = "store_error")
         }
         return affected.map { it.key }
     }
+
+    /** Whether the store still holds something for [key]'s tokens; a store that cannot say counts as holding them. */
+    private suspend fun tokensHeld(key: String): Boolean = runCatching { tokens.cache.holds(key) }.getOrDefault(true)
 
     /**
      * The account list did not open, so the accounts an event names are not known here. An `iss_sub` subject (alone,
@@ -646,8 +664,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
         // The tokens must be gone: a removal that failed leaves the SET unacknowledged, for redelivery.
         runCatching { tokens.delete(key) }
-        val gone = runCatching { !tokens.cache.holds(key) }.getOrDefault(false)
-        if (!gone) throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens could not be removed; the event is left for redelivery", code = "store_error")
+        if (tokensHeld(key)) throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens could not be removed; the event is left for redelivery", code = "store_error")
         if (!known) {
             serial {
                 // A stronger outcome is never replaced by a weaker one: ended stays ended.

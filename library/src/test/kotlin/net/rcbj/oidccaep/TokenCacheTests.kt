@@ -609,21 +609,82 @@ class TokenCacheRevocationTests {
     @Test fun testAnAccountSignedInWhileTheListIsUnreadableIsEndedTheUsualWay() = runBlocking {
         val op = StubOP()
         val store = PlainStore()
-        val keys = FlakyKeys(fixedKeys("a"))
-        val first = managerOver(store, keys, op).restore()
+        val both = mapOf("list" to ByteArray(32) { 1 }, "tok" to ByteArray(32) { 2 })
+        val index = ByteArray(32) { 7 }
+        val first = managerOver(store, CacheKeyProvider.of(both, "list", index), op).restore()
         first.signIn(StubBrowser(op))
         first.close()
-        keys.down = true
-        val second = managerOver(store, keys, op).restore()
+        // New entries are sealed under "tok"; the key of the stored list ("list") fails, as a Keystore key can.
+        val inner = CacheKeyProvider.of(both, "tok", index)
+        val failing = object : CacheKeyProvider {
+            override fun current() = inner.current()
+            override fun byId(kid: String): javax.crypto.SecretKey? = if (kid == "list") throw IllegalStateException("keystore busy") else inner.byId(kid)
+            override fun indexKey() = inner.indexKey()
+        }
+        val left = Collections.synchronizedList(mutableListOf<String>())
+        val second = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = failing),
+            onLeave = { a, _ -> left.add(a.key) })).restore()
+        assertTrue(second.list().isEmpty())
         op.sub = "user-2"
         val bob = second.addAccount(StubBrowser(op)).account.key
         val ended = Collections.synchronizedList(mutableListOf<String>())
         second.events.subscribe { if (it is AccountManager.Event.Ended) ended.add(it.account.key) }
-        keys.down = false // the Keystore is back; the list has not been read again yet
         assertEquals(listOf(bob), second.revokeFor(event(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-2"))))
         assertEquals(Account.Status.ENDED, second.get(bob)?.status)
-        // Ended through end(): the Ended event is emitted (setting the status alone emits nothing).
+        // Ended through end(): its hook runs and the Ended event is emitted (setting the status alone does neither).
         assertEquals(listOf(bob), ended.toList())
+        assertEquals(listOf(bob), left.toList())
+    }
+
+    @Test fun testAFailedRemovalLeavesTheEventUnacknowledgedAndARedeliveryRemovesThem() = runBlocking {
+        val op = StubOP()
+        var failDeletes = false
+        val store = object : TokenStore {
+            val inner = PlainStore()
+            override suspend fun get(key: String) = inner.get(key)
+            override suspend fun set(key: String, value: ByteArray) = inner.set(key, value)
+            override suspend fun delete(key: String) = if (failDeletes) throw IllegalStateException("disk full") else inner.delete(key)
+            override val isPersistent: Boolean get() = false
+        }
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        failDeletes = true
+        assertThrowsCode("store_error") { accounts.revokeFor(event(CAEP.SESSION_REVOKED, Subject.issSub(ISSUER, "user-1"))) }
+        assertNotNull(TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
+        failDeletes = false
+        // Redelivered: the account is already ended, and its tokens go now.
+        assertEquals(listOf(alice), accounts.revokeFor(event(CAEP.SESSION_REVOKED, Subject.issSub(ISSUER, "user-1"))))
+        assertNull(TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
+    }
+
+    @Test fun testActivationKeepsTokensThatDoNotOpenNow() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val both = mapOf("list" to ByteArray(32) { 1 }, "tok" to ByteArray(32) { 2 })
+        val index = ByteArray(32) { 7 }
+        val first = managerOver(store, CacheKeyProvider.of(both, "list", index), op).restore()
+        val signedIn = first.signIn(StubBrowser(op))
+        val alice = signedIn.account.key
+        first.close()
+        // The tokens are written again under the other key; the list and the active account stay under "list".
+        TokenManager(first.client, store, autoRefresh = false,
+            tokenCache = TokenCacheOptions(keyProvider = CacheKeyProvider.of(both, "tok", index))).set(alice, signedIn.tokenSet)
+        // A provider that holds both but fails for "tok", as a Keystore that fails for one key.
+        val inner = CacheKeyProvider.of(both, "list", index)
+        val failing = object : CacheKeyProvider {
+            override fun current() = inner.current()
+            override fun byId(kid: String): javax.crypto.SecretKey? = if (kid == "tok") throw IllegalStateException("keystore busy") else inner.byId(kid)
+            override fun indexKey() = inner.indexKey()
+        }
+        val errors = Collections.synchronizedList(mutableListOf<String>())
+        val second = managerOver(store, failing, op)
+        second.events.subscribe { if (it is AccountManager.Event.ActivationError) errors.add(it.error.code ?: "") }
+        second.restore()
+        assertEquals(listOf("store_error"), errors.toList())
+        assertEquals(Account.Status.SIGNED_IN, second.get(alice)?.status)
+        assertNotNull(TokenManager(first.client, store, autoRefresh = false,
+            tokenCache = TokenCacheOptions(keyProvider = CacheKeyProvider.of(both, "tok", index))).get(alice))
     }
 
     @Test fun testARefusedAttachLeavesNoHandlers() = runBlocking {
