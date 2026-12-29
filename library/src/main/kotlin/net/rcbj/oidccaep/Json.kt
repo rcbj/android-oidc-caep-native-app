@@ -42,8 +42,17 @@ public fun JsonObject.string(key: String): String? = this[key].stringValue
 public fun JsonElement.jsonString(pretty: Boolean = false): String =
     (if (pretty) prettyJson else compactJson).encodeToString(JsonElement.serializer(), this)
 
-/** Parses a JSON document. */
-public fun parseJson(text: String): JsonElement = compactJson.parseToJsonElement(text)
+/** The deepest nesting of arrays and objects [parseJson] accepts. */
+internal const val MAX_JSON_DEPTH: Int = 64
+
+/**
+ * Parses a JSON document. A document nested deeper than [MAX_JSON_DEPTH] is refused (IllegalArgumentException)
+ * before it is parsed, so no tree this library holds, stores or serializes again is deeper than that.
+ */
+public fun parseJson(text: String): JsonElement {
+    if (jsonNestingExceeds(text, MAX_JSON_DEPTH)) throw IllegalArgumentException("JSON nested deeper than $MAX_JSON_DEPTH")
+    return compactJson.parseToJsonElement(text)
+}
 public fun parseJson(data: ByteArray): JsonElement = parseJson(data.decodeToString())
 
 /** Parses a JSON document that must be an object. */
@@ -175,4 +184,27 @@ internal fun hasDuplicateMembers(text: String): Boolean {
     } catch (e: NumberFormatException) {
         return true
     }
+}
+
+/** Whether [text] opens more than [max] arrays and objects inside one another, strings skipped. Iterative. */
+internal fun jsonNestingExceeds(text: String, max: Int): Boolean {
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (c in text) {
+        if (inString) {
+            when {
+                escaped -> escaped = false
+                c == '\\' -> escaped = true
+                c == '"' -> inString = false
+            }
+            continue
+        }
+        when (c) {
+            '"' -> inString = true
+            '{', '[' -> if (++depth > max) return true
+            '}', ']' -> depth--
+        }
+    }
+    return false
 }

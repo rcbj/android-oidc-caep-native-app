@@ -100,6 +100,14 @@ class HeaderStrictnessTests {
             } catch (e: com.nimbusds.jose.JOSEException) {
                 assertEquals("$party is not base64url", e.message)
             }
+            // Through decryptJWE the result is the one error. The header is the AAD, so the tag would fail here even
+            // without the check: the direct provider call above is the one that pins the refusal.
+            val forged = (listOf(Base64URL.encode(bad.jsonBytes())) + parts.drop(1)).joinToString(".")
+            try {
+                decryptJWE(forged, listOf(key), JWEPolicy(setOf("ECDH-ES+A128KW"), setOf("A128GCM")))
+                fail(party)
+            } catch (e: JOSEError.DecryptionFailed) {
+            }
         }
         // The unchanged JWE still decrypts.
         assertEquals("plaintext", decryptJWE(jwe, listOf(key), JWEPolicy(setOf("ECDH-ES+A128KW"), setOf("A128GCM"))).plaintext.decodeToString())
