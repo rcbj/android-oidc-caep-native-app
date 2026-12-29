@@ -99,6 +99,12 @@ public data class AccountManagerOptions(
     public val onDeactivate: (suspend (Account) -> Unit)? = null,
     /** Runs before an account's tokens are deleted by sign-out or [AccountManager.end] (e.g. to delete its CAEP stream while its tokens still work). */
     public val onLeave: (suspend (Account, AccountAccess) -> Unit)? = null,
+    /**
+     * The token cache's lifetimes and keys (docs/token-cache.md). The lifetimes apply to each account's tokens, not to
+     * the account list: an account whose tokens expired stays listed as `tokens-missing`, and [AccountManager.resume]
+     * signs it in again.
+     */
+    public val tokenCache: TokenCacheOptions = TokenCacheOptions(),
 )
 
 /** What a completed sign-in did. */
@@ -145,7 +151,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     }
 
     public val events: EventHub<Event> = EventHub()
-    public val tokens: TokenManager = TokenManager(client, options.store, options.refreshSkew)
+    public val tokens: TokenManager = TokenManager(client, options.store, options.refreshSkew, tokenCache = options.tokenCache)
+
+    /** The account list and the active account, sealed and slotted like the tokens; no lifetimes. */
+    private val listCache = TokenCache(options.store, TokenCache.NS_ACCOUNTS, options.tokenCache, lifetimes = false) {
+        client.options.now().toEpochMilli()
+    }
 
     private val dispatcher = actorDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -176,7 +187,8 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
         if (!restored) {
             restored = true
-            options.store.getJSON(options.storeKey)?.get("accounts").arrayValue?.let { list ->
+            removeLegacyEntries()
+            readList()?.get("accounts").arrayValue?.let { list ->
                 accounts.clear()
                 for (item in list) item.objectValue?.let(Account::fromJson)?.let { accounts[it.key] = it }
             }
@@ -184,7 +196,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             accounts.entries.removeAll { it.value.status == Account.Status.SIGNED_OUT && (it.value.changedAt ?: Instant.EPOCH).isBefore(forgetBefore) }
             persist()
         }
-        val remembered = options.store.get(activeStoreKey)?.decodeToString()
+        val remembered = listCache.read(activeStoreKey)?.let { entry -> entry.data.decodeToString().also { entry.data.fill(0) } }
         if (remembered != null && accounts.containsKey(remembered)) {
             try { activateInternal(remembered) } catch (e: Exception) {
                 events.emit(Event.ActivationError(accounts[remembered], OIDCError.wrap(e)))
@@ -339,7 +351,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             }
         }
         activeKeyValue = key
-        options.store.set(activeStoreKey, key.encodeToByteArray())
+        listCache.write(activeStoreKey, key.encodeToByteArray())
         if (accounts[key]?.status == Account.Status.SIGNED_IN) {
             accounts[key] = accounts[key]!!.copy(lastUsedAt = now)
             persist()
@@ -353,7 +365,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         val key = activeKeyValue ?: return
         tokens.unschedule(key)
         activeKeyValue = null
-        runCatching { options.store.delete(activeStoreKey) }
+        runCatching { listCache.remove(activeStoreKey) }
         val a = accounts[key]
         val hook = options.onDeactivate
         if (a != null && hook != null) hook(a)
@@ -422,7 +434,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         runCatching { tokens.delete(key) }
         if (activeKeyValue == key) {
             activeKeyValue = null
-            runCatching { options.store.delete(activeStoreKey) }
+            runCatching { listCache.remove(activeStoreKey) }
             events.emit(Event.Activated(null, a))
         }
         events.emit(Event.Forgotten(a))
@@ -513,8 +525,73 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     private suspend fun persist() {
         persistLock.withLock("accounts") {
             val snapshot = serial { listNow() }
-            options.store.setJSON(options.storeKey, jsonObjectOf("accounts" to JsonArray(snapshot.map { it.toJson() })))
+            val bytes = jsonObjectOf("accounts" to JsonArray(snapshot.map { it.toJson() })).jsonBytes()
+            try { listCache.write(options.storeKey, bytes) } finally { bytes.fill(0) }
         }
+    }
+
+    private suspend fun readList(): JsonObject? {
+        val entry = listCache.read(options.storeKey) ?: return null
+        return try { parseJson(entry.data) as? JsonObject } catch (e: Exception) { null } finally { entry.data.fill(0) }
+    }
+
+    /**
+     * Entries written before the token cache (under the raw account keys, `accounts` and `active:accounts`) are
+     * removed: those accounts sign in once more (docs/token-cache.md, "Upgrading").
+     */
+    private suspend fun removeLegacyEntries() {
+        runCatching {
+            val legacy = options.store.getJSON(options.storeKey) ?: return@runCatching
+            legacy["accounts"].arrayValue?.forEach { item -> item.objectValue?.string("key")?.let { options.store.delete(it) } }
+            options.store.delete(options.storeKey)
+            options.store.delete(activeStoreKey)
+        }
+    }
+
+    // MARK: Shared Signals
+
+    /**
+     * Removes the cached tokens of the accounts a security event is about, through the store, when [receiver]
+     * delivers one of [revokingEvents]. Call it for each receiver you start; without it, nothing changes. Your own
+     * handlers on the receiver still run.
+     *
+     * - CAEP `session-revoked` (by `sid` when the subject names a session, else every account of the subject) and
+     *   the RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` and
+     *   `identifier-changed`: the account is ended ([end]); it stays listed as `ended`.
+     * - CAEP `credential-change` and `token-claims-change`: the tokens are removed and the account is listed as
+     *   `tokens-missing`, so the next use signs in again ([resume]) and gets tokens with the new claims.
+     */
+    public fun attach(receiver: SSFReceiver): SSFReceiver {
+        for (type in revokingEvents) receiver.onEvent(type) { event -> revokeFor(event) }
+        return receiver
+    }
+
+    /** What [attach] acts on for one event. Returns the keys of the accounts whose tokens were removed. */
+    internal suspend fun revokeFor(event: SecurityEvent): List<String> {
+        val subject = event.subject ?: return emptyList()
+        val affected = accountsForSubject(subject).filter { it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING }
+        val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
+        for (a in affected) {
+            if (event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE) dropTokens(a.key) else end(a.key, reason)
+        }
+        return affected.map { it.key }
+    }
+
+    /** The account's tokens are removed (not revoked); it is listed as `tokens-missing`. */
+    private suspend fun dropTokens(key: String) = serial {
+        runCatching { tokens.delete(key) }
+        if (accounts[key]?.status == Account.Status.SIGNED_IN) {
+            setStatus(key, Account.Status.TOKENS_MISSING)
+            persist()
+            events.emit(Event.Updated(accounts[key]!!))
+            events.emit(Event.Change)
+        }
+    }
+
+    public companion object {
+        /** The events [attach] removes tokens on. */
+        public val revokingEvents: List<String> = listOf(CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
+            RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED)
     }
 }
 

@@ -1,0 +1,535 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+//
+// The token cache (docs/token-cache.md): envelopes, slots, lifetimes, compare-and-set, revocation on Shared Signals,
+// redaction. Not a port: the Swift library's counterpart is written beside it.
+
+package net.rcbj.oidccaep
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Instant
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
+
+/** An application's own store: plain bytes by key, no key provider, the interface's default compare-and-set. */
+class PlainStore(private val provider: CacheKeyProvider? = null) : TokenStore {
+    private val lock = Mutex()
+    val values = HashMap<String, ByteArray>()
+    override suspend fun get(key: String): ByteArray? = lock.withLock { values[key] }
+    override suspend fun set(key: String, value: ByteArray): Unit = lock.withLock { values[key] = value }
+    override suspend fun delete(key: String): Unit = lock.withLock { values.remove(key) }
+    override val isPersistent: Boolean get() = false
+    override val cacheKeyProvider: CacheKeyProvider? get() = provider
+    suspend fun dump(): String = lock.withLock { values.entries.joinToString("\n") { it.key + "=" + it.value.decodeToString() } }
+}
+
+class MemoryDump(private val store: MemoryTokenStore) {
+    suspend fun text(): String {
+        val out = StringBuilder()
+        for (key in store.keys()) out.append(key).append('=').append(store.get(key)?.decodeToString() ?: "").append('\n')
+        return out.toString()
+    }
+}
+
+private fun fixedKeys(vararg kids: String): CacheKeyProvider =
+    CacheKeyProvider.of(kids.associateWith { kid -> ByteArray(32) { (kid.hashCode() + it).toByte() } }, kids.last(), ByteArray(32) { 7 })
+
+class CacheSealTests {
+    @Test fun testEnvelopeFormatAndBinding() {
+        val keys = CacheKeyProvider.random()
+        val slot = CacheSeal.slot(keys, "ns", "id")
+        val env = CacheSeal.seal(keys, "ns", slot, "secret".encodeToByteArray())
+        val o = parseJson(env) as JsonObject
+        assertEquals(setOf("v", "kid", "nonce", "ct"), o.keys)
+        assertEquals(1L, o["v"].longValue)
+        assertEquals(12, Base64URL.decode(o.string("nonce")!!)!!.size)
+        assertEquals("secret", CacheSeal.open(keys, "ns", slot, env)!!.decodeToString())
+        // Another slot, namespace or key does not open it; neither does a changed byte.
+        assertNull(CacheSeal.open(keys, "ns", "other", env))
+        assertNull(CacheSeal.open(keys, "ns2", slot, env))
+        assertNull(CacheSeal.open(CacheKeyProvider.random(), "ns", slot, env))
+        val ct = Base64URL.decode(o.string("ct")!!)!!.also { it[0] = (it[0].toInt() xor 1).toByte() }
+        assertNull(CacheSeal.open(keys, "ns", slot, o.with("ct", Base64URL.encode(ct)).jsonString()))
+        assertNull(CacheSeal.open(keys, "ns", slot, "plaintext"))
+        // A fresh nonce per write.
+        assertNotEquals(env, CacheSeal.seal(keys, "ns", slot, "secret".encodeToByteArray()))
+    }
+
+    @Test fun testSlotsAreKeyedAndNamespaced() {
+        val keys = fixedKeys("a")
+        assertEquals(CacheSeal.slot(keys, "ns", "id"), CacheSeal.slot(keys, "ns", "id"))
+        assertNotEquals(CacheSeal.slot(keys, "ns", "id"), CacheSeal.slot(keys, "other", "id"))
+        val otherIndex = CacheKeyProvider.of(mapOf("b" to ByteArray(32)), "b", ByteArray(32) { 8 })
+        assertNotEquals(CacheSeal.slot(keys, "ns", "id"), CacheSeal.slot(otherIndex, "ns", "id"))
+        // Without a provider, SHA-256 of the same framing.
+        val plain = CacheSeal.slot(null, "ns", "id")
+        assertEquals(43, plain.length)
+        assertNotEquals(plain, CacheSeal.slot(keys, "ns", "id"))
+        // The framing is length-prefixed: ("ab","c") and ("a","bc") differ.
+        assertNotEquals(CacheSeal.slot(null, "ab", "c"), CacheSeal.slot(null, "a", "bc"))
+    }
+
+    @Test fun testRotationReadsOldEntriesByKid() {
+        val old = CacheKeyProvider.of(mapOf("k1" to ByteArray(32) { 1 }), "k1", ByteArray(32) { 9 })
+        val env = CacheSeal.seal(old, "ns", "s", "x".encodeToByteArray())
+        val rotated = CacheKeyProvider.of(mapOf("k1" to ByteArray(32) { 1 }, "k2" to ByteArray(32) { 2 }), "k2", ByteArray(32) { 9 })
+        assertEquals("x", CacheSeal.open(rotated, "ns", "s", env)!!.decodeToString())
+        assertEquals("k2", (parseJson(CacheSeal.seal(rotated, "ns", "s", "y".encodeToByteArray())) as JsonObject).string("kid"))
+        assertThrowsCodeSync("invalid_argument") { CacheKeyProvider.of(mapOf("k" to ByteArray(16)), "k", ByteArray(32)) }
+        assertThrowsCodeSync("invalid_argument") { CacheKeyProvider.of(mapOf("k" to ByteArray(32)), "nope", ByteArray(32)) }
+        assertThrowsCodeSync("invalid_argument") { CacheKeyProvider.of(mapOf("k" to ByteArray(32)), "k", ByteArray(31)) }
+    }
+
+    @Test fun testTheKeystoreProviderFallsBackSilentlyOffDevice() {
+        // A JVM has no AndroidKeyStore: the default provider uses an in-memory random key, without an error.
+        val p = androidKeystoreCacheKeyProvider() as FallbackCacheKeyProvider
+        val env = CacheSeal.seal(p, "ns", "s", "x".encodeToByteArray())
+        assertTrue(p.isFallback)
+        assertEquals("x", CacheSeal.open(p, "ns", "s", env)!!.decodeToString())
+        assertTrue(p.current().kid.startsWith("mem-"))
+    }
+
+    @Test fun testNothingPrintsAKey() {
+        val keys = fixedKeys("a")
+        val key = keys.current()
+        val raw = Base64URL.encode(key.key.encoded)
+        for (text in listOf(key.toString(), keys.toString(), androidKeystoreCacheKeyProvider().toString(), CacheKeyProvider.random().toString())) {
+            assertTrue(text, text.contains("<redacted>"))
+            assertFalse(text.contains(raw))
+        }
+    }
+
+    private fun assertThrowsCodeSync(code: String, body: () -> Unit) = runBlocking { assertThrowsCode(code) { body() } }
+}
+
+class TokenCacheStoreTests {
+    private class Clock(start: Instant = Instant.now()) {
+        val ms = AtomicLong(start.toEpochMilli())
+        fun now(): Instant = Instant.ofEpochMilli(ms.get())
+        fun advance(seconds: Long) { ms.addAndGet(seconds * 1000) }
+    }
+
+    @Test fun testTheMemoryStoreHoldsOnlySealedEntriesUnderSlots() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val store = MemoryTokenStore()
+        val tokens = TokenManager(client, store, autoRefresh = false)
+        tokens.set("account-key", ts)
+        val dump = MemoryDump(store).text()
+        assertFalse(dump.contains("account-key"))
+        assertFalse(dump.contains(ts.accessToken))
+        assertFalse(dump.contains(ts.refreshToken!!))
+        assertFalse(dump.contains(ts.idToken!!))
+        assertEquals(listOf(CacheSeal.slot(store.cacheKeyProvider, TokenCache.NS_TOKENS, "account-key")), store.keys())
+        assertEquals(ts.accessToken, tokens.get("account-key")?.accessToken)
+    }
+
+    @Test fun testAnApplicationStoreWithoutAKeyStaysUnsealedWithOneWarning() = runBlocking {
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        val previous = OIDCLog.handler
+        OIDCLog.handler = { level, message -> if (level == OIDCLog.Level.WARNING && message.startsWith("Token cache")) warnings.add(message) }
+        try {
+            val op = StubOP()
+            val client = makeClient(op)
+            val ts = client.authorize(StubBrowser(op)).tokenSet
+            val store = PlainStore()
+            val a = TokenManager(client, store, autoRefresh = false)
+            TokenManager(client, store, autoRefresh = false)
+            a.set("k", ts)
+            assertEquals(1, warnings.size)
+            assertTrue(warnings[0].contains("TokenCacheOptions.keyProvider"))
+            // Unsealed, as before, but under a slot (SHA-256), with the lifetimes' timestamps.
+            // The token set is base64url inside "data": readable by anybody who reads the store, as before.
+            val stored = parseJson(store.values.values.single()) as JsonObject
+            assertEquals(ts.accessToken, TokenSet.fromJson(parseJsonObject(Base64URL.decode(stored.string("data")!!)!!)).accessToken)
+            assertEquals(setOf(CacheSeal.slot(null, TokenCache.NS_TOKENS, "k")), store.values.keys)
+            assertEquals(ts.accessToken, a.get("k")?.accessToken)
+        } finally {
+            OIDCLog.handler = previous
+        }
+    }
+
+    @Test fun testTheOptInKeyProviderSealsAnApplicationStore() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val store = PlainStore()
+        val keys = fixedKeys("app-1")
+        val tokens = TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
+        tokens.set("k", ts)
+        val slot = CacheSeal.slot(keys, TokenCache.NS_TOKENS, "k")
+        val env = parseJson(store.values[slot]!!) as JsonObject
+        assertEquals("app-1", env.string("kid"))
+        // A second manager with the same keys (another process) reads it; one without them does not, and removes it.
+        assertEquals(ts.accessToken, TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get("k")?.accessToken)
+        val other = TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = fixedKeys("app-2")))
+        assertNull(other.get("k"))
+        assertNotNull("a different index key looks in another slot; the entry is untouched", store.values[slot])
+    }
+
+    @Test fun testAnEntryThatDoesNotOpenIsNoSessionAndIsDeleted() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val keys = fixedKeys("a")
+        val store = PlainStore(keys)
+        val tokens = TokenManager(client, store, autoRefresh = false)
+        val slot = CacheSeal.slot(keys, TokenCache.NS_TOKENS, "k")
+        // A plaintext entry in a sealed slot (legacy, or written by somebody without the key).
+        store.values[slot] = ts.json.jsonBytes()
+        assertNull(tokens.get("k"))
+        assertNull(store.values[slot])
+        // A changed byte.
+        tokens.set("k", ts)
+        val env = store.values[slot]!!.decodeToString()
+        store.values[slot] = env.replace("\"ct\":\"", "\"ct\":\"A").encodeToByteArray()
+        assertNull(tokens.get("k"))
+        assertNull(store.values[slot])
+        // A legacy entry under the raw key is removed too.
+        store.values["k"] = ts.json.jsonBytes()
+        assertNull(tokens.get("k"))
+        assertNull(store.values["k"])
+    }
+
+    @Test fun testIdleAndAbsoluteLifetimesAreCheckedAtRead() = runBlocking {
+        val op = StubOP()
+        op.expiresIn = 10_000_000
+        val clock = Clock()
+        val client = makeClient(op) { it.copy(now = clock::now) }
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val store = MemoryTokenStore()
+        val tokens = TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(idleTimeoutSec = 3600, absoluteLifetimeSec = 7200))
+        tokens.set("k", ts)
+        clock.advance(3000)
+        assertNotNull(tokens.get("k")) // touched: lastUsedAt moves
+        clock.advance(3000)
+        assertNotNull("6000 s since sign-in, 3000 since the last read", tokens.get("k"))
+        clock.advance(1300)
+        assertNull("past the absolute lifetime", tokens.get("k"))
+        assertTrue("removed, not only hidden", store.keys().isEmpty())
+
+        tokens.set("k", ts)
+        clock.advance(3600)
+        assertNull("idle for the whole idle timeout", tokens.get("k"))
+        assertTrue(store.keys().isEmpty())
+    }
+
+    @Test fun testZeroTurnsALifetimeOffAndTheDefaultsAreADayAndThirtyDays() = runBlocking {
+        assertEquals(86_400L, TokenCacheOptions().idleTimeoutSec)
+        assertEquals(2_592_000L, TokenCacheOptions().absoluteLifetimeSec)
+        val op = StubOP()
+        op.expiresIn = 10_000_000
+        val clock = Clock()
+        val client = makeClient(op) { it.copy(now = clock::now) }
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val tokens = TokenManager(client, MemoryTokenStore(), autoRefresh = false, tokenCache = TokenCacheOptions(0, 0))
+        tokens.set("k", ts)
+        clock.advance(400L * 86_400)
+        assertNotNull(tokens.get("k"))
+        val defaults = TokenManager(client, MemoryTokenStore(), autoRefresh = false)
+        defaults.set("k", ts)
+        clock.advance(86_399)
+        assertNotNull(defaults.get("k"))
+        clock.advance(86_400)
+        assertNull(defaults.get("k"))
+    }
+
+    @Test fun testLastUsedAtIsWrittenAtMostOnceAMinute() = runBlocking {
+        val op = StubOP()
+        op.expiresIn = 10_000_000
+        val clock = Clock()
+        val client = makeClient(op) { it.copy(now = clock::now) }
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val writes = AtomicLong()
+        val store = object : TokenStore {
+            val inner = MemoryTokenStore()
+            override suspend fun get(key: String) = inner.get(key)
+            override suspend fun set(key: String, value: ByteArray) = inner.set(key, value)
+            override suspend fun delete(key: String) = inner.delete(key)
+            override val cacheKeyProvider get() = inner.cacheKeyProvider
+            override suspend fun compareAndSet(key: String, expected: ByteArray?, next: ByteArray?): Boolean {
+                writes.incrementAndGet()
+                return inner.compareAndSet(key, expected, next)
+            }
+        }
+        val tokens = TokenManager(client, store, autoRefresh = false)
+        tokens.set("k", ts)
+        repeat(10) { tokens.get("k"); clock.advance(5) }
+        assertEquals(0, writes.get())
+        clock.advance(60)
+        tokens.get("k")
+        tokens.get("k")
+        assertEquals(1, writes.get())
+    }
+
+    @Test fun testTheDefaultCompareAndSetOfAnApplicationStore() = runBlocking {
+        val store = PlainStore()
+        assertTrue(store.compareAndSet("a", null, "1".encodeToByteArray()))
+        assertFalse(store.compareAndSet("a", null, "2".encodeToByteArray()))
+        assertFalse(store.compareAndSet("a", "x".encodeToByteArray(), "2".encodeToByteArray()))
+        assertTrue(store.compareAndSet("a", "1".encodeToByteArray(), "2".encodeToByteArray()))
+        assertTrue(store.compareAndSet("a", "2".encodeToByteArray(), null))
+        assertNull(store.get("a"))
+        val memory = MemoryTokenStore()
+        assertTrue(memory.compareAndSet("a", null, "1".encodeToByteArray()))
+        assertFalse(memory.compareAndSet("a", "2".encodeToByteArray(), null))
+        assertTrue(memory.compareAndSet("a", "1".encodeToByteArray(), null))
+    }
+
+    @Test fun testSignOutInOneManagerIsSeenByAnotherOverTheSameStore() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val store = MemoryTokenStore()
+        val a = TokenManager(client, store, autoRefresh = false)
+        val b = TokenManager(client, store, autoRefresh = false)
+        a.set("k", ts)
+        assertEquals(ts.accessToken, b.get("k")?.accessToken)
+        a.delete("k")
+        assertNull(b.get("k"))
+        assertThrowsCode("no_tokens") { b.refresh("k") }
+    }
+
+    @Test fun testARefreshNeverResurrectsAnEntryDeletedWhileItRan() = runBlocking {
+        val op = StubOP()
+        op.tokenDelay = 300
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val store = MemoryTokenStore()
+        val a = TokenManager(client, store, autoRefresh = false)
+        val b = TokenManager(client, store, autoRefresh = false)
+        a.set("k", ts)
+        val refreshing = async(Dispatchers.Default) { runCatching { a.refresh("k") } }
+        kotlinx.coroutines.delay(100)
+        b.delete("k") // another process signs out while the request is in flight
+        val result = refreshing.await()
+        assertEquals("no_tokens", (result.exceptionOrNull() as? OIDCError)?.code)
+        assertNull(a.get("k"))
+        assertNull(b.get("k"))
+        assertTrue("the tokens issued meanwhile are revoked", op.revoked.isNotEmpty())
+    }
+
+    @Test fun testParallelRefreshesInTwoManagersOverOneStore() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val ts = client.authorize(StubBrowser(op)).tokenSet
+        val store = MemoryTokenStore()
+        val managers = listOf(TokenManager(client, store, autoRefresh = false), TokenManager(client, store, autoRefresh = false))
+        managers[0].set("k", ts)
+        repeat(8) { round ->
+            val gate = CompletableDeferred<Unit>()
+            val calls = (0 until 8).map { i ->
+                async(Dispatchers.Default) {
+                    gate.await()
+                    runCatching { managers[i % 2].getTokenSet("k", forceRefresh = true) }
+                }
+            }
+            gate.complete(Unit)
+            val results = calls.awaitAll()
+            val failures = results.mapNotNull { it.exceptionOrNull() }
+            assertTrue("round $round: $failures", failures.isEmpty())
+            // Both managers see one entry, and its refresh token is the live one: the next refresh works.
+            val now0 = managers[0].get("k")
+            assertNotNull(now0)
+            assertEquals(now0?.accessToken, managers[1].get("k")?.accessToken)
+        }
+        assertNotNull(managers[1].refresh("k"))
+    }
+}
+
+class TokenCacheRevocationTests {
+    private class Setup(val op: StubOP, val store: MemoryTokenStore, val accounts: AccountManager, val other: TokenManager,
+                        val alice: String, val bob: String)
+
+    /** Two accounts (user-1 with sid-1, user-2 with sid-2), and a second token manager over the same store. */
+    private suspend fun setUp(): Setup {
+        val op = StubOP()
+        val store = MemoryTokenStore()
+        val client = makeClient(op)
+        val accounts = AccountManager(client, AccountManagerOptions(store = store)).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        op.sub = "user-2"
+        op.sid = "sid-2"
+        op.email = "bob@example.test"
+        val bob = accounts.addAccount(StubBrowser(op)).account.key
+        return Setup(op, store, accounts, TokenManager(client, store, autoRefresh = false), alice, bob)
+    }
+
+    private fun event(type: String, subId: JsonObject, payload: JsonObject = emptyJsonObject): SecurityEvent {
+        val set = jsonObjectOf("iss" to ISSUER, "jti" to randomToken(), "events" to jsonObjectOf(type to payload), "sub_id" to subId)
+        return SecurityEvent(type, payload, set, "")
+    }
+
+    @Test fun testEveryRevokingEventRemovesExactlyTheAccountItNames() = runBlocking {
+        for (type in AccountManager.revokingEvents) {
+            val s = setUp()
+            val removed = s.accounts.revokeFor(event(type, Subject.issSub(ISSUER, "user-2")))
+            assertEquals(type, listOf(s.bob), removed)
+            assertNull(type, s.other.get(s.bob))
+            assertNull(type, s.accounts.tokens.get(s.bob))
+            assertNotNull(type, s.other.get(s.alice))
+            val status = s.accounts.get(s.bob)?.status
+            if (type == CAEP.CREDENTIAL_CHANGE || type == CAEP.TOKEN_CLAIMS_CHANGE) {
+                assertEquals(type, Account.Status.TOKENS_MISSING, status)
+            } else {
+                assertEquals(type, Account.Status.ENDED, status)
+            }
+            assertEquals(type, Account.Status.SIGNED_IN, s.accounts.get(s.alice)?.status)
+            s.accounts.close()
+        }
+    }
+
+    @Test fun testASessionRevokedNamingASessionRemovesOnlyThatSession() = runBlocking {
+        val s = setUp()
+        val wrongSession = Subject.complex(mapOf("user" to Subject.issSub(ISSUER, "user-1"), "session" to Subject.opaque("sid-9")))
+        assertEquals(emptyList<String>(), s.accounts.revokeFor(event(CAEP.SESSION_REVOKED, wrongSession)))
+        assertNotNull(s.other.get(s.alice))
+        val rightSession = Subject.complex(mapOf("user" to Subject.issSub(ISSUER, "user-1"), "session" to Subject.opaque("sid-1")))
+        assertEquals(listOf(s.alice), s.accounts.revokeFor(event(CAEP.SESSION_REVOKED, rightSession)))
+        assertNull(s.other.get(s.alice))
+        assertNotNull(s.other.get(s.bob))
+    }
+
+    @Test fun testAnEventAboutNobodyHereChangesNothing() = runBlocking {
+        val s = setUp()
+        assertEquals(emptyList<String>(), s.accounts.revokeFor(event(RISC.ACCOUNT_PURGED, Subject.issSub(ISSUER, "user-3"))))
+        assertEquals(emptyList<String>(), s.accounts.revokeFor(event(RISC.ACCOUNT_PURGED, Subject.issSub("https://other.test", "user-1"))))
+        assertNotNull(s.other.get(s.alice))
+        assertNotNull(s.other.get(s.bob))
+    }
+
+    @Test fun testAnAttachedReceiverRemovesTokensAndAnUnattachedOneDoesNot() = runBlocking {
+        val s = setUp()
+        val active = s.accounts.getTokenSet()
+        fun receiver() = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer = ISSUER, authorization = SSFAuthorization.oidc(s.accounts.client) { active },
+            pollInterval = 3600.0, transport = s.op, onEventReceived = null))
+        // Not attached: the default path, nothing removed.
+        val plain = receiver()
+        s.op.queueSET(CAEP.SESSION_REVOKED, subId = Subject.issSub(ISSUER, "user-1"))
+        plain.start(catchUp = true)
+        plain.stop()
+        assertNotNull(s.other.get(s.alice))
+        // Attached.
+        val attached = s.accounts.attach(receiver())
+        s.op.queueSET(RISC.CREDENTIAL_COMPROMISE, subId = Subject.issSub(ISSUER, "user-1"))
+        attached.start(catchUp = true)
+        attached.stop()
+        assertNull(s.other.get(s.alice))
+        assertNotNull(s.other.get(s.bob))
+        assertTrue(RISC.IDENTIFIER_CHANGED in SSFReceiverConfiguration(transmitterIssuer = ISSUER).eventsRequested)
+    }
+
+    @Test fun testRevocationRacingARefreshLeavesNoTokens() = runBlocking {
+        val s = setUp()
+        s.op.tokenDelay = 300
+        val refreshing = async(Dispatchers.Default) { runCatching { s.other.refresh(s.bob) } }
+        kotlinx.coroutines.delay(100)
+        s.accounts.revokeFor(event(CAEP.SESSION_REVOKED, Subject.issSub(ISSUER, "user-2")))
+        refreshing.await()
+        assertNull(s.other.get(s.bob))
+        assertNull(s.accounts.tokens.get(s.bob))
+    }
+
+    @Test fun testTheAccountListIsSealedAndSurvivesARestore() = runBlocking {
+        val s = setUp()
+        val dump = MemoryDump(s.store).text()
+        assertFalse(dump.contains("alice@example.test"))
+        assertFalse(dump.contains(s.alice))
+        val again = AccountManager(s.accounts.client, AccountManagerOptions(store = s.store)).restore()
+        assertEquals(setOf(s.alice, s.bob), again.list().map { it.key }.toSet())
+        assertEquals(s.bob, again.activeKey())
+    }
+
+    @Test fun testLegacyEntriesAreRemovedOnRestore() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore(fixedKeys("a"))
+        val legacyKey = accountKey(ISSUER, "user-1")
+        store.values["accounts"] = jsonObjectOf("accounts" to listOf(jsonObjectOf("key" to legacyKey, "status" to "signed-in",
+            "addedAt" to 1.0, "lastUsedAt" to 1.0))).jsonBytes()
+        store.values["active:accounts"] = legacyKey.encodeToByteArray()
+        store.values[legacyKey] = "{}".encodeToByteArray()
+        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store)).restore()
+        assertTrue(accounts.list().isEmpty())
+        assertNull(accounts.activeKey())
+        assertFalse(store.values.containsKey("accounts"))
+        assertFalse(store.values.containsKey("active:accounts"))
+        assertFalse(store.values.containsKey(legacyKey))
+    }
+}
+
+class TokenCacheRedactionTests {
+    @Test fun testNoTokenIsPrinted() = runBlocking {
+        val op = StubOP()
+        val client = makeClient(op)
+        val result = client.authorize(StubBrowser(op))
+        val ts = result.tokenSet
+        val texts = listOf(ts.toString(), result.toString(), TokenManager.Event.Refreshed("k", ts).toString(),
+            AuthorizationTransaction("st", "no", "verifier-123", "r", null, null, null, null, ISSUER, CLIENT_ID, 0.0).toString(),
+            TokenCache.Entry("slot", ByteArray(1), "data".encodeToByteArray(), 0, 0).toString())
+        for (text in texts) {
+            assertFalse(text, text.contains(ts.accessToken))
+            assertFalse(text, text.contains(ts.refreshToken!!))
+            assertFalse(text, text.contains(ts.idToken!!))
+            assertFalse(text, text.contains("verifier-123"))
+            assertTrue(text, text.contains("<redacted>"))
+        }
+    }
+
+    @Test fun testTransactionsAreSealedAndSlotted() = runBlocking {
+        val op = StubOP()
+        val held = Collections.synchronizedMap(HashMap<String, ByteArray>())
+        val keys = CacheKeyProvider.random()
+        val transactions = object : TransactionStore {
+            override suspend fun set(id: String, value: ByteArray) { held[id] = value }
+            override suspend fun take(id: String): ByteArray? = held.remove(id)
+            override suspend fun sweep(cutoff: Instant) {}
+            override val cacheKeyProvider: CacheKeyProvider get() = keys
+        }
+        val client = makeClient(op) { it.copy(transactionStore = transactions) }
+        val request = client.createAuthorizationRequest()
+        val text = held.entries.joinToString { it.key + "=" + it.value.decodeToString() }
+        assertFalse(text.contains(request.state))
+        assertFalse(text.contains("codeVerifier"))
+        assertEquals("ok", client.completeAuthorization(op.authorize(request.url)).tokenSet.let { "ok" })
+        assertTrue(held.isEmpty())
+    }
+
+    @Test fun testAnApplicationTransactionStoreWithoutAKeyStillWorks() = runBlocking {
+        val op = StubOP()
+        val held = Collections.synchronizedMap(HashMap<String, ByteArray>())
+        val transactions = object : TransactionStore {
+            override suspend fun set(id: String, value: ByteArray) { held[id] = value }
+            override suspend fun take(id: String): ByteArray? = held.remove(id)
+            override suspend fun sweep(cutoff: Instant) {}
+        }
+        val client = makeClient(op) { it.copy(transactionStore = transactions) }
+        val request = client.createAuthorizationRequest()
+        assertFalse(held.containsKey(request.state))
+        assertNotNull(client.completeAuthorization(op.authorize(request.url)).tokenSet.accessToken)
+    }
+
+    @Test fun testTheConfigurationReadsTheLifetimes() {
+        val base = jsonObjectOf("MetadataURL" to "$ISSUER/.well-known/openid-configuration", "ClientID" to CLIENT_ID, "RedirectURI" to REDIRECT.toString())
+        assertEquals(TokenCacheOptions(), OIDCAppConfiguration.fromObject(base).tokenCache)
+        val set = OIDCAppConfiguration.fromObject(base.with("tokenCache.idleTimeoutSec", 60).with("tokenCache.absoluteLifetimeSec", 0)).tokenCache
+        assertEquals(60L, set.idleTimeoutSec)
+        assertEquals(0L, set.absoluteLifetimeSec)
+        assertTrue(OIDCAppConfiguration.fromObject(base).dpop)
+        runBlocking { assertThrowsCode("invalid_argument") { OIDCAppConfiguration.fromObject(base.with("tokenCache.idleTimeoutSec", -1)) } }
+    }
+}

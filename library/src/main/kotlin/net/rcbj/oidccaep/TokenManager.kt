@@ -22,6 +22,10 @@ import java.util.UUID
  * - Concurrent refreshes of one key are merged into one token-endpoint call, and a refresh and a delete of one key
  *   never interleave, so a rotating refresh token is never presented twice and revoked tokens are never written back.
  * - [set] with `schedule = false`, and [unschedule], keep a key's tokens without refreshing them.
+ * - The store holds each key's tokens under a slot (an HMAC of the key), sealed with AES-256-GCM when the store has
+ *   a key provider, with the idle and absolute lifetimes of [tokenCache] checked at every read: an expired entry is
+ *   removed and [get] answers null (docs/token-cache.md). A refresh is written back by compare-and-set against what
+ *   it read, so a key deleted (signed out, revoked) while the refresh ran is never written back.
  */
 public class TokenManager(
     public val client: OIDCClient,
@@ -30,6 +34,7 @@ public class TokenManager(
     internal val autoRefresh: Boolean = true,
     internal val minRefreshDelay: Double = 1.0,
     internal val retryDelay: Double = 5.0,
+    internal val tokenCache: TokenCacheOptions = TokenCacheOptions(),
 ) {
     public sealed class Event {
         /** New tokens obtained with the refresh token. */
@@ -53,11 +58,13 @@ public class TokenManager(
 
     private val now: Instant get() = client.options.now()
 
+    internal val cache = TokenCache(store, TokenCache.NS_TOKENS, tokenCache, lifetimes = true) { client.options.now().toEpochMilli() }
+
     private suspend fun <T> serial(body: suspend () -> T): T = withContext(dispatcher) { body() }
 
     /** Stores tokens for a key and (unless [schedule] is false) schedules their proactive refresh. */
     public suspend fun set(key: String, tokenSet: TokenSet, schedule: Boolean = true): TokenSet = serial {
-        store.setJSON(key, tokenSet.json)
+        writeNew(key, tokenSet)
         if (schedule) wanted.add(key) else unscheduleNow(key)
         scheduleTimer(key, tokenSet)
         tokenSet
@@ -77,10 +84,31 @@ public class TokenManager(
         timers.remove(key)?.second?.cancel()
     }
 
-    /** The cached tokens (possibly expired) for [key]. */
-    public suspend fun get(key: String): TokenSet? {
-        val json = store.getJSON(key) ?: return null
-        return try { TokenSet.fromJson(json) } catch (e: OIDCError) { null }
+    /**
+     * The cached tokens (the access token possibly expired) for [key]. Null when there are none, or when the entry
+     * has passed the cache's idle or absolute lifetime or no longer opens (it is then removed).
+     */
+    public suspend fun get(key: String): TokenSet? = read(key)?.second
+
+    /** The entry and its tokens. A legacy entry (kept under the raw key before the slots) is removed: no session. */
+    private suspend fun read(key: String): Pair<TokenCache.Entry, TokenSet>? {
+        val entry = cache.read(key)
+        if (entry == null) {
+            runCatching { if (store.get(key) != null) store.delete(key) }
+            return null
+        }
+        return try {
+            entry to TokenSet.fromJson(parseJsonObject(entry.data))
+        } catch (e: OIDCError) {
+            null
+        } finally {
+            entry.data.fill(0)
+        }
+    }
+
+    private suspend fun writeNew(key: String, tokenSet: TokenSet) {
+        val bytes = tokenSet.json.jsonBytes()
+        try { cache.write(key, bytes) } finally { bytes.fill(0) }
     }
 
     /** A usable access token for [key]. Prefer [getTokenSet] when the token may be DPoP-bound: its `tokenType` decides the header. */
@@ -115,31 +143,56 @@ public class TokenManager(
 
     private suspend fun performRefresh(key: String): TokenSet {
         val before = get(key) ?: throw OIDCError(OIDCError.Kind.GENERAL, "No tokens cached for $key", code = "no_tokens")
+        var sent: String? = null
         try {
-            return locks.withLock(lockName(key)) { refreshHoldingLock(key, before) }
+            return locks.withLock(lockName(key)) { refreshHoldingLock(key, before) { sent = it } }
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             val e = OIDCError.wrap(error)
+            if (e.kind == OIDCError.Kind.OAUTH && e.code == "invalid_grant" && sent != null) {
+                // Another process sharing the store may have rotated the refresh token first: its tokens are used.
+                // The store is read once, after a moment for that process to write what the provider gave it.
+                delay(REUSE_SETTLE_MS)
+                val again = runCatching { get(key) }.getOrNull()
+                if (again != null && again.refreshToken != sent) {
+                    serial { scheduleTimer(key, again) }
+                    return again
+                }
+            }
             events.emit(Event.RefreshError(key, e))
             if (e.kind == OIDCError.Kind.OAUTH && (e.code == "invalid_grant" || e.code == "invalid_client")) serial { drop(key, Event.Expired(key)) }
             throw e
         }
     }
 
-    private suspend fun refreshHoldingLock(key: String, before: TokenSet): TokenSet {
-        val current = get(key) ?: throw OIDCError(OIDCError.Kind.GENERAL, "Tokens for $key were removed", code = "no_tokens")
+    private suspend fun refreshHoldingLock(key: String, before: TokenSet, sending: (String?) -> Unit): TokenSet {
+        val (entry, current) = read(key) ?: throw OIDCError(OIDCError.Kind.GENERAL, "Tokens for $key were removed", code = "no_tokens")
         // Another refresh may have finished while this one waited for the lock.
         if (current.accessToken != before.accessToken && !current.isExpired(refreshSkew, now)) {
             serial { scheduleTimer(key, current) }
             return current
         }
+        sending(current.refreshToken)
         val next = client.refresh(current)
-        // The key may have been deleted while the request was in flight. Its new tokens are revoked rather than left valid at the OP.
-        if (store.get(key) == null) {
-            client.revokeQuietly(next.accessToken, next.refreshToken)
-            throw OIDCError(OIDCError.Kind.GENERAL, "Tokens for $key were removed during refresh", code = "no_tokens")
+        // Written back only over exactly what was read: the key may have been deleted (signed out, revoked by a
+        // security event, here or in another process) while the request was in flight, and is never resurrected.
+        val bytes = next.json.jsonBytes()
+        val replaced = try { cache.replace(entry, bytes) } finally { bytes.fill(0) }
+        if (!replaced) {
+            val theirs = get(key)
+            if (theirs == null) {
+                // Its new tokens are revoked rather than left valid at the OP.
+                client.revokeQuietly(next.accessToken, next.refreshToken)
+                throw OIDCError(OIDCError.Kind.GENERAL, "Tokens for $key were removed during refresh", code = "no_tokens")
+            }
+            // Somebody else (a sign-in, another process's refresh) wrote newer tokens: theirs stand.
+            serial { scheduleTimer(key, theirs) }
+            return theirs
         }
-        set(key, next, schedule = serial { key in wanted })
+        serial {
+            if (key !in wanted) unscheduleNow(key)
+            scheduleTimer(key, next)
+        }
         events.emit(Event.Refreshed(key, next))
         return next
     }
@@ -167,7 +220,7 @@ public class TokenManager(
 
     private suspend fun drop(key: String, event: Event) {
         unscheduleNow(key)
-        runCatching { store.delete(key) }
+        runCatching { cache.remove(key) }
         events.emit(event)
     }
 
@@ -209,4 +262,9 @@ public class TokenManager(
     internal fun shutdown() = scope.cancel()
 
     private fun lockName(key: String) = "refresh:$key"
+
+    private companion object {
+        /** How long a refused refresh waits before it reads the store again (another process's rotation). */
+        const val REUSE_SETTLE_MS = 200L
+    }
 }

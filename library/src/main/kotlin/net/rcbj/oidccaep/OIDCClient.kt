@@ -222,6 +222,33 @@ public class OIDCClient private constructor(
     private val rsNonces = DPoPNonceCache()
     private val usedStates = HashMap<String, Instant>()
 
+    // Transactions are stored under a slot of their `state`, sealed when the store has a key (docs/token-cache.md).
+    private val transactionKeys: CacheKeyProvider? = options.transactionStore.cacheKeyProvider.also {
+        if (it == null) warnUnsealedOnce(options.transactionStore, "TransactionStore.cacheKeyProvider")
+    }
+
+    private suspend fun putTransaction(id: String, value: ByteArray) {
+        val slot = CacheSeal.slot(transactionKeys, TokenCache.NS_TRANSACTIONS, id)
+        val keys = transactionKeys
+        if (keys == null) {
+            options.transactionStore.set(slot, value)
+            return
+        }
+        try {
+            options.transactionStore.set(slot, CacheSeal.seal(keys, TokenCache.NS_TRANSACTIONS, slot, value).encodeToByteArray())
+        } finally {
+            value.fill(0)
+        }
+    }
+
+    /** The transaction, removed as it is read; null when there is none or it does not open. */
+    private suspend fun takeTransaction(id: String): ByteArray? {
+        val slot = CacheSeal.slot(transactionKeys, TokenCache.NS_TRANSACTIONS, id)
+        val stored = options.transactionStore.take(slot) ?: return null
+        val keys = transactionKeys ?: return stored
+        return CacheSeal.open(keys, TokenCache.NS_TRANSACTIONS, slot, stored.decodeToString())
+    }
+
     public val issuer: String get() = metadata.issuer
     public val clientID: String get() = options.clientID
     internal val now: Instant get() = options.now()
@@ -459,7 +486,7 @@ public class OIDCClient private constructor(
 
         val transaction = AuthorizationTransaction(state, nonce, codeVerifier, redirectURI.toString(), opts.maxAge, opts.acrValues, opts.expectedSub,
             opts.context, metadata.issuer, options.clientID, now.seconds)
-        options.transactionStore.set(state, transaction.toJson().jsonBytes())
+        putTransaction(state, transaction.toJson().jsonBytes())
         return AuthorizationRequest(url, state)
     }
 
@@ -483,8 +510,12 @@ public class OIDCClient private constructor(
 
         // STATE: look up and REMOVE the transaction (single use), then check it thoroughly.
         val returned = p.get("state")?.takeIf { it.isNotEmpty() } ?: throw OIDCError.validation("state missing from authorization response", code = "state_missing")
-        val transaction = options.transactionStore.take(returned)?.let { data ->
-            (try { parseJson(data) } catch (e: Exception) { null } as? JsonObject)?.let(AuthorizationTransaction::fromJson)
+        val transaction = takeTransaction(returned)?.let { data ->
+            try {
+                (try { parseJson(data) } catch (e: Exception) { null } as? JsonObject)?.let(AuthorizationTransaction::fromJson)
+            } finally {
+                data.fill(0)
+            }
         }
         if (transaction == null) {
             val reused = synchronized(usedStates) { usedStates.containsKey(returned) }
@@ -711,7 +742,7 @@ public class OIDCClient private constructor(
         if (!logoutHint.isNullOrEmpty()) params.append("logout_hint", logoutHint)
         if (redirect != null) {
             params.append("state", state)
-            options.transactionStore.set("logout:$state", LogoutTransaction(state, context, now.seconds).toJson().jsonBytes())
+            putTransaction("logout:$state", LogoutTransaction(state, context, now.seconds).toJson().jsonBytes())
         }
         return EndSessionRequest(endpoint.appendingQuery(params), state)
     }
@@ -723,7 +754,7 @@ public class OIDCClient private constructor(
     public suspend fun completeEndSession(callbackURL: URI): JsonElement? {
         val returned = responseParameters(callbackURL).get("state")?.takeIf { it.isNotEmpty() }
             ?: throw OIDCError.validation("state missing from logout response", code = "state_missing")
-        val held = options.transactionStore.take("logout:$returned")?.let { data ->
+        val held = takeTransaction("logout:$returned")?.let { data ->
             (try { parseJson(data) } catch (e: Exception) { null } as? JsonObject)?.let(LogoutTransaction::fromJson)
         }
         if (held == null || !timingSafeEqual(returned, held.state)) throw OIDCError.validation("Unknown or already-used logout state", code = "state_mismatch")

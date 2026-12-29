@@ -48,6 +48,7 @@ public object RISC {
     public const val OPT_OUT_EFFECTIVE: String = RISC_BASE + "opt-out-effective"
     public const val RECOVERY_ACTIVATED: String = RISC_BASE + "recovery-activated"
     public const val RECOVERY_INFORMATION_CHANGED: String = RISC_BASE + "recovery-information-changed"
+    public const val SESSIONS_REVOKED: String = RISC_BASE + "sessions-revoked"
 }
 
 /** SSF delivery methods. */

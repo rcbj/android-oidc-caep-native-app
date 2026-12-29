@@ -105,8 +105,8 @@ public data class SSFReceiverConfiguration(
     public val authorization: SSFAuthorization? = null,
     /** Expected SET `aud`. Default: the `aud` in the stream configuration. */
     public val audience: List<String>? = null,
-    /** Default: every CAEP event type. */
-    public val eventsRequested: List<String> = CAEP.all,
+    /** Default: every CAEP event type, and RISC `identifier-changed` ([AccountManager.attach] acts on it). */
+    public val eventsRequested: List<String> = CAEP.all + RISC.IDENTIFIER_CHANGED,
     /** Use an existing stream instead of creating one. */
     public val streamID: String? = null,
     public val description: String = "android-oidc-caep-native-app receiver",
