@@ -93,6 +93,10 @@ internal class RoutedJWEDecrypter(private val key: JWEDecryptionKey, private val
         authTag: com.nimbusds.jose.util.Base64URL?,
         aad: ByteArray,
     ): ByteArray {
+        // Every segment must be canonical base64url, as decryptJWE also requires: Nimbus's decoder ignores a last
+        // character's unused bits.
+        val segments = listOf(header.parsedBase64URL, encryptedKey, iv, cipherText, authTag)
+        if (segments.any { it != null && !net.rcbj.oidccaep.Base64URL.isCanonical(it.toString()) }) throw JOSEException("Not base64url")
         val alg = header.algorithm.name
         val enc = header.encryptionMethod ?: throw JOSEException("No enc")
         if (AlgorithmTable.jweEnc(enc.name) != Provider.STANDARD) throw JOSEException("Unsupported enc")

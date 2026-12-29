@@ -187,7 +187,10 @@ internal class VerificationKey(private val jwk: JsonObject) {
 
     /** Verifies a JWS Nimbus parsed, over its own signing input. */
     fun verify(jws: JWSObject): Boolean = try {
-        fits(jws.header.algorithm.name) && jws.verify(verifier(jws.header))
+        // Nimbus's Base64URL ignores a last character's unused bits (and characters outside the alphabet): every
+        // segment it parsed must be canonical base64url, whichever provider verifies.
+        jws.parsedParts.all { Base64URL.isCanonical(it.toString()) } &&
+            fits(jws.header.algorithm.name) && jws.verify(verifier(jws.header))
     } catch (e: Exception) {
         false
     }
