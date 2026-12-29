@@ -188,7 +188,11 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         if (!restored) {
             restored = true
             removeLegacyEntries()
-            readList()?.get("accounts").arrayValue?.let { list ->
+            val stored = readList()
+            // A list that is there but does not open now (a Keystore failure, a provider without its kid) is kept:
+            // nothing is written over it until it opens (persist()).
+            if (stored == null && listCache.holds(options.storeKey)) listUnreadable = true
+            stored?.get("accounts").arrayValue?.let { list ->
                 accounts.clear()
                 for (item in list) item.objectValue?.let(Account::fromJson)?.let { accounts[it.key] = it }
             }
@@ -521,9 +525,27 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
     }
 
-    /** Writes the account list. The snapshot is taken under the lock, so the last write is the latest list. */
+    /** The stored list could not be opened at restore: it is not written over until it opens. */
+    @Volatile private var listUnreadable = false
+
+    /**
+     * Writes the account list. The snapshot is taken under the lock, so the last write is the latest list. While the
+     * stored list does not open, nothing is written: the accounts it holds would be lost. Once it opens, the accounts
+     * it lists that this manager does not know are added first.
+     */
     private suspend fun persist() {
         persistLock.withLock("accounts") {
+            if (listUnreadable) {
+                if (listCache.holds(options.storeKey)) {
+                    val stored = readList() ?: return@withLock
+                    serial {
+                        stored["accounts"].arrayValue?.forEach { item ->
+                            item.objectValue?.let(Account::fromJson)?.let { if (!accounts.containsKey(it.key)) accounts[it.key] = it }
+                        }
+                    }
+                }
+                listUnreadable = false
+            }
             val snapshot = serial { listNow() }
             val bytes = jsonObjectOf("accounts" to JsonArray(snapshot.map { it.toJson() })).jsonBytes()
             try { listCache.write(options.storeKey, bytes) } finally { bytes.fill(0) }

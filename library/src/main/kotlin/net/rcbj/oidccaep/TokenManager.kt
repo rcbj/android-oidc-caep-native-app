@@ -174,11 +174,13 @@ public class TokenManager(
                 // Removed only if it is still exactly the entry whose refresh token was refused: a sign-in written
                 // meanwhile stays, and then the key has not expired (no Expired event, so an AccountManager does not
                 // end it). Nothing there any more is expired too.
-                val from = sentFrom
                 val held = again ?: runCatching { read(key) }.getOrNull()
+                // The entry as re-read when it still holds the refused token (a slow refresh may have touched its
+                // lastUsedAt meanwhile), else the one the token was sent from.
+                val target = if (held != null && held.second.refreshToken == sent) held.first else sentFrom
                 serial {
                     val removed = held == null ||
-                        (from != null && runCatching { cache.removeIfUnchanged(from) }.getOrDefault(false))
+                        (target != null && runCatching { cache.removeIfUnchanged(target) }.getOrDefault(false))
                     if (removed) {
                         unscheduleNow(key)
                         events.emit(Event.Expired(key))

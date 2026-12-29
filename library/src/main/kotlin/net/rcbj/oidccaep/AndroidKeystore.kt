@@ -259,8 +259,9 @@ public class KeystoreTokenStore(
     public val keyAlias: String = "${context.packageName}.oidc-tokens-key",
     /**
      * The keys [TokenManager] and [AccountManager] seal entries with before this store encrypts them again: Keystore
-     * keys under `"$keyAlias.cache"`, so entries survive a relaunch. An entry that no longer opens (the key was lost
-     * with a reinstall or a backup restored on another device) is treated as signed out and deleted.
+     * keys under `"$keyAlias.cache"`, so entries survive a relaunch. An entry no key here can open (the key was lost
+     * with a reinstall or a backup restored on another device, or the Keystore failed) is no session, and is kept;
+     * one whose tag fails under a key held here is deleted (docs/token-cache.md).
      */
     override val cacheKeyProvider: CacheKeyProvider? = androidKeystoreCacheKeyProvider("$keyAlias.cache", context.applicationContext),
 ) : TokenStore {

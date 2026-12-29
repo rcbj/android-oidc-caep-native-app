@@ -405,6 +405,9 @@ internal class TokenCache(
 
     suspend fun remove(id: String): Unit = withContext(Dispatchers.IO) { store.delete(slot(id)) }
 
+    /** Whether the slot for [id] holds anything, readable or not. */
+    suspend fun holds(id: String): Boolean = withContext(Dispatchers.IO) { store.get(slot(id)) != null }
+
     private fun encode(slot: String, data: ByteArray, createdAt: Long, lastUsedAt: Long): ByteArray {
         val body = jsonObjectOf("createdAt" to createdAt, "lastUsedAt" to lastUsedAt, "data" to Base64URL.encode(data)).jsonBytes()
         val k = keys ?: return body

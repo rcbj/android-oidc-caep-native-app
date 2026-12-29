@@ -205,10 +205,11 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
         get() = synchronized(attachedEvents) { configuration.eventsRequested + attachedEvents.filter { it !in configuration.eventsRequested } }
 
     /**
-     * Adds event types to what a stream this receiver creates or re-points asks for ([eventsRequested]). Call it
-     * before [start]; a stream already running keeps its types until [updateStream].
+     * Adds event types to what a stream this receiver creates or re-points asks for ([eventsRequested]). Only before
+     * [start]: once the receiver has a stream it throws [IllegalStateException] (use [updateStream] then).
      */
     public fun requestEvents(types: Collection<String>): SSFReceiver {
+        check(stream == null) { "requestEvents (and AccountManager.attach) must be called before start(): this receiver already has a stream" }
         synchronized(attachedEvents) { attachedEvents.addAll(types) }
         return this
     }
@@ -309,6 +310,13 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
         val id = configuration.streamID
         if (id != null) {
             stream = getStream(id)
+            // An existing stream asks for what it was created with. The events requestEvents added are added to it
+            // when it lacks any; nothing else about it changes (a stream nobody attached to is never re-pointed).
+            val added = synchronized(attachedEvents) { attachedEvents.toList() }
+            val has = stream?.get("events_requested").stringArrayValue ?: emptyList()
+            if (added.any { it !in has }) {
+                stream = updateStream(jsonObjectOf("events_requested" to has + added.filter { it !in has }))
+            }
         } else if (metadata?.get("configuration_endpoint") != null) {
             try {
                 stream = createStream()

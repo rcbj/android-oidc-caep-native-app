@@ -20,6 +20,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.time.Instant
 import java.util.Collections
@@ -494,6 +495,52 @@ class TokenCacheRevocationTests {
         val created = attached.stream?.string("stream_id")
         val asked = s.op.stream(created ?: "")?.get("events_requested").stringArrayValue ?: emptyList()
         assertTrue(asked.toString(), RISC.IDENTIFIER_CHANGED in asked)
+    }
+
+    @Test fun testAttachAfterStartIsRefusedAndAKnownStreamGetsTheEvents() = runBlocking {
+        val s = setUp()
+        val active = s.accounts.getTokenSet()
+        fun receiver(id: String? = null) = SSFReceiver(SSFReceiverConfiguration(transmitterIssuer = ISSUER,
+            authorization = SSFAuthorization.oidc(s.accounts.client) { active }, streamID = id, pollInterval = 3600.0,
+            transport = s.op, onEventReceived = null))
+        val first = receiver()
+        first.start()
+        val id = first.stream?.string("stream_id")!!
+        try {
+            s.accounts.attach(first)
+            fail("attach after start() must throw")
+        } catch (e: IllegalStateException) {
+            // Expected: nothing would have been requested.
+        }
+        first.stop()
+        assertFalse(RISC.ACCOUNT_PURGED in (s.op.stream(id)?.get("events_requested").stringArrayValue ?: emptyList()))
+        // A configured streamID: start() adds what attach asks for to the existing stream, and keeps what it had.
+        val known = s.accounts.attach(receiver(id))
+        known.start()
+        known.stop()
+        val asked = s.op.stream(id)?.get("events_requested").stringArrayValue ?: emptyList()
+        assertTrue(asked.toString(), asked.containsAll(CAEP.all + RISC.ACCOUNT_PURGED + RISC.IDENTIFIER_CHANGED))
+    }
+
+    @Test fun testAnAccountListThatDoesNotOpenIsNeverWrittenOver() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val keys = fixedKeys("a")
+        val first = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys))).restore()
+        first.signIn(StubBrowser(op))
+        first.close()
+        val slot = CacheSeal.slot(keys, TokenCache.NS_ACCOUNTS, "accounts")
+        val before = store.values[slot]!!.copyOf()
+        // Same index key, no key for the list's kid (a Keystore failure, a rotation that dropped it).
+        val second = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = fixedKeys("b")))).restore()
+        assertTrue(second.list().isEmpty())
+        op.sub = "user-2"
+        second.addAccount(StubBrowser(op))
+        assertTrue("the list that did not open survives", store.values[slot]!!.contentEquals(before))
+        second.close()
+        // With its key back, the first account is still listed.
+        val third = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys))).restore()
+        assertEquals(listOf(accountKey(ISSUER, "user-1")), third.list().map { it.key })
     }
 
     @Test fun testRevocationRacingARefreshLeavesNoTokens() = runBlocking {
