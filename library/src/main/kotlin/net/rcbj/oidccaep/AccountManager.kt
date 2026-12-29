@@ -530,7 +530,11 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     /** The stored list could not be opened at restore: it is not written over until it opens. */
     @Volatile private var listUnreadable = false
 
-    /** Security events' outcomes for accounts (by key) while the list did not open: reason and status. */
+    /**
+     * Security events' outcomes for accounts (by key) while the list did not open: reason and status. Held in memory
+     * only, never persisted: if the process ends before the list opens, the outcome is lost, but the account's tokens
+     * were already removed, so the next activation lists it as `tokens-missing` and it signs in again.
+     */
     private val pendingOutcomes = HashMap<String, Pair<String?, Account.Status>>()
 
     /**
@@ -633,15 +637,22 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
         val key = accountKey(iss, sub)
         val tokensOnly = event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE
+        val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
+        val known = serial { accounts[key] != null }
+        if (known) {
+            // An account this manager holds (signed in while the list could not be read) is ended, or loses its
+            // tokens, the usual way: hooks, events and the status all follow.
+            if (tokensOnly) dropTokens(key) else end(key, reason)
+        }
+        // The tokens must be gone: a removal that failed leaves the SET unacknowledged, for redelivery.
         runCatching { tokens.delete(key) }
-        serial {
-            val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
-            // A stronger outcome is never replaced by a weaker one: ended stays ended.
-            if (!tokensOnly || pendingOutcomes[key] == null) pendingOutcomes[key] = if (tokensOnly) null to Account.Status.TOKENS_MISSING else reason to Account.Status.ENDED
-            accounts[key]?.let { a ->
-                if (a.status == Account.Status.SIGNED_IN || a.status == Account.Status.TOKENS_MISSING) {
-                    setStatus(key, pendingOutcomes[key]!!.second)
-                    if (!tokensOnly) accounts[key] = accounts[key]!!.copy(endedReason = reason)
+        val gone = runCatching { !tokens.cache.holds(key) }.getOrDefault(false)
+        if (!gone) throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens could not be removed; the event is left for redelivery", code = "store_error")
+        if (!known) {
+            serial {
+                // A stronger outcome is never replaced by a weaker one: ended stays ended.
+                if (!tokensOnly || pendingOutcomes[key] == null) {
+                    pendingOutcomes[key] = if (tokensOnly) null to Account.Status.TOKENS_MISSING else reason to Account.Status.ENDED
                 }
             }
         }

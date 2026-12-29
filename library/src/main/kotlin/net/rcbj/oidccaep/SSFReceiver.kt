@@ -316,6 +316,9 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
             // logged and the stream used as it was.
             val added = synchronized(attachedEvents) { attachedEvents.toList() }
             val has = stream?.get("events_requested").stringArrayValue
+            if (has == null && added.isNotEmpty()) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "SSFReceiver: stream $id does not say which event types it requests; the requested types are not added to it")
+            }
             if (has != null && added.any { it !in has }) {
                 val current = stream
                 try {

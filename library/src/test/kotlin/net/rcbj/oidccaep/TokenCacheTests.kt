@@ -584,6 +584,50 @@ class TokenCacheRevocationTests {
         assertEquals(Account.Status.SIGNED_IN, third.get(bob)?.status)
     }
 
+    @Test fun testAFailedRemovalWhileTheListIsUnreadableLeavesTheEventUnacknowledged() = runBlocking {
+        val op = StubOP()
+        val keys = FlakyKeys(fixedKeys("a"))
+        var failDeletes = false
+        val store = object : TokenStore {
+            val inner = PlainStore()
+            override suspend fun get(key: String) = inner.get(key)
+            override suspend fun set(key: String, value: ByteArray) = inner.set(key, value)
+            override suspend fun delete(key: String) = if (failDeletes) throw IllegalStateException("disk full") else inner.delete(key)
+            override val isPersistent: Boolean get() = false
+        }
+        val first = managerOver(store, keys, op).restore()
+        first.signIn(StubBrowser(op))
+        first.close()
+        keys.down = true
+        val second = managerOver(store, keys, op).restore()
+        failDeletes = true
+        assertThrowsCode("store_error") { second.revokeFor(event(CAEP.SESSION_REVOKED, Subject.issSub(ISSUER, "user-1"))) }
+        failDeletes = false
+        assertEquals(listOf(accountKey(ISSUER, "user-1")), second.revokeFor(event(CAEP.SESSION_REVOKED, Subject.issSub(ISSUER, "user-1"))))
+    }
+
+    @Test fun testAnAccountSignedInWhileTheListIsUnreadableIsEndedTheUsualWay() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val keys = FlakyKeys(fixedKeys("a"))
+        val first = managerOver(store, keys, op).restore()
+        first.signIn(StubBrowser(op))
+        first.close()
+        keys.down = true
+        val left = Collections.synchronizedList(mutableListOf<String>())
+        val second = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys),
+            onLeave = { a, _ -> left.add(a.key) })).restore()
+        op.sub = "user-2"
+        val bob = second.addAccount(StubBrowser(op)).account.key
+        val ended = Collections.synchronizedList(mutableListOf<String>())
+        second.events.subscribe { if (it is AccountManager.Event.Ended) ended.add(it.account.key) }
+        keys.down = false // the Keystore is back; the list has not been read again yet
+        assertEquals(listOf(bob), second.revokeFor(event(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-2"))))
+        assertEquals(Account.Status.ENDED, second.get(bob)?.status)
+        assertEquals(listOf(bob), ended.toList())
+        assertEquals(listOf(bob), left.toList())
+    }
+
     @Test fun testARefusedAttachLeavesNoHandlers() = runBlocking {
         val s = setUp()
         val active = s.accounts.getTokenSet()
