@@ -10,39 +10,39 @@ title: Signature and encryption algorithms
 
 `asymmetricJWSAlgorithms` (also exposed as `supportedIDTokenAlgorithms`) is the one allow-list for every signature the library verifies: ID Tokens, signed UserInfo responses and Security Event Tokens (`SSFReceiver`). All three go through the same verifier (`JWS.kt`, `PQSignatures.kt`), which takes the algorithm from this list and the key, never from the token alone (RFC 8725 §3.1). Asymmetric algorithms only: this is a public client and has no secret.
 
-| Algorithm | Kind | Verified on | Notes |
-|---|---|---|---|
-| `RS256` | RSA PKCS#1 v1.5, SHA-256 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
-| `RS384` | RSA PKCS#1 v1.5, SHA-384 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
-| `RS512` | RSA PKCS#1 v1.5, SHA-512 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more |
-| `PS256` | RSA-PSS, SHA-256 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length |
-| `PS384` | RSA-PSS, SHA-384 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length |
-| `PS512` | RSA-PSS, SHA-512 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length |
-| `ES256` | ECDSA P-256, SHA-256 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-256`; signature `r \|\| s` |
-| `ES384` | ECDSA P-384, SHA-384 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-384`; signature `r \|\| s` |
-| `ES512` | ECDSA P-521, SHA-512 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-521`; signature `r \|\| s` |
-| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `secp256k1`; signature `r \|\| s` |
-| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | ID Tokens, signed UserInfo, SETs | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` |
-| `Ed25519` | EdDSA Ed25519 (RFC 9864) | ID Tokens, signed UserInfo, SETs | `OKP` key with `crv` `Ed25519` only |
-| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 |
-| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 |
-| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 |
-| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name |
-| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name |
-| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | ID Tokens, signed UserInfo, SETs | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name |
-| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name |
-| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | ID Tokens, signed UserInfo, SETs | `AKP` key; -07 name |
-| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name |
-| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name |
-| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 name (dropped in -07) |
-| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 name (dropped in -07) |
+| Algorithm | Kind | Verified on | Notes | Provider |
+|---|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more | Nimbus |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more | Nimbus |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more | Nimbus |
+| `PS256` | RSA-PSS, SHA-256 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length | Nimbus |
+| `PS384` | RSA-PSS, SHA-384 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length | Nimbus |
+| `PS512` | RSA-PSS, SHA-512 | ID Tokens, signed UserInfo, SETs | RSA key of 2048 bits or more; salt = hash length | Nimbus |
+| `ES256` | ECDSA P-256, SHA-256 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-256`; signature `r \|\| s` | Nimbus |
+| `ES384` | ECDSA P-384, SHA-384 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-384`; signature `r \|\| s` | Nimbus |
+| `ES512` | ECDSA P-521, SHA-512 | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `P-521`; signature `r \|\| s` | Nimbus |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | ID Tokens, signed UserInfo, SETs | `EC` key, `crv` `secp256k1`; signature `r \|\| s` | iya |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | ID Tokens, signed UserInfo, SETs | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` | iya |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864) | ID Tokens, signed UserInfo, SETs | `OKP` key with `crv` `Ed25519` only | iya |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 | iya |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 | iya |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 | iya |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name | iya |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | ID Tokens, signed UserInfo, SETs | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name | iya |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | ID Tokens, signed UserInfo, SETs | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name | iya |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name | iya |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | ID Tokens, signed UserInfo, SETs | `AKP` key; -07 name | iya |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name | iya |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 and -07 name | iya |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 name (dropped in -07) | iya |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | ID Tokens, signed UserInfo, SETs | `AKP` key; -03 name (dropped in -07) | iya |
 
 - **Which algorithm is accepted where:** an ID Token must carry exactly `idTokenSignedResponseAlg` (default `RS256`), which must be in the table and in the provider's `id_token_signing_alg_values_supported`. `makeClient` with no `IDTokenSignedResponseAlg` in `oidc_configuration.json` picks `RS256` when the provider offers it, else the first offered algorithm in the table. A signed UserInfo response may use any algorithm in the table unless `userinfoSignedResponseAlg` pins one. A SET may use any algorithm in the table.
 - **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
 - **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm: its `kty`, an `EC` or `OKP` key's `crv`, an `AKP` key's `alg`; a key's own `alg`, `use` (`sig`) and `key_ops` (`verify`), when present, must agree. RSA keys under 2048 bits are refused. The JWKS is cached for 600 seconds and fetched again, at most once every 30 seconds, when no key fits.
 - **Refused:** `none`, `HS256`/`HS384`/`HS512` and every other name not in the table, and a header with `crit` or `b64`.
 - **`at_hash`:** the hash comes from an explicit table (`tokenHashAlgorithm`), the one iya-sts uses, never from the digits in the name: SHA-256 for `RS256` `PS256` `ES256` `ES256K` `ML-DSA-44` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` `ML-DSA-44-ES256` `ML-DSA-65-ES256`; SHA-384 for `RS384` `PS384` `ES384` `ML-DSA-65` `ML-DSA-65-ES384` `ML-DSA-87-ES384`; SHA-512 for `RS512` `PS512` `ES512` `EdDSA` (both curves) `Ed25519` `ML-DSA-87` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519`; SHAKE256 with 114 octets of output for `ML-DSA-87-Ed448`. `c_hash` is not checked: the library uses the authorization code flow, where the ID Token comes from the token endpoint.
-- **Runtime:** RSA (PKCS #1 v1.5 and PSS) and ECDSA on P-256/384/521 use the platform's JCA (Conscrypt; the `r || s` signature is converted to DER). `ES256K`, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and the composites use BouncyCastle `org.bouncycastle:bcprov-jdk18on` 1.87 (the MIT-style Bouncy Castle Licence) through its lightweight API, never registered as a JCA provider, so it does not touch the platform's providers or Android's own repackaged copy (`com.android.org.bouncycastle`). Android's providers have no ML-DSA, SLH-DSA, Ed448 or secp256k1, and Ed25519 only from API 33. The same library signs (`Signers.kt`: everything but RSA and P-256/384/521 ECDSA, which use the JCA) and decrypts (`JWE.kt`: ML-KEM, X25519, X448, ECDH, KMAC256, SHA-3/SHAKE, AES Key Wrap, ChaCha20-Poly1305 and RFC 9180 HPKE; AES-GCM, AES-CBC, HMAC and RSA-OAEP use the JCA). Minimum Android API level 28 (minSdk 28).
+- **Runtime:** the provider column names who verifies each algorithm (the [Providers](#providers) table below is the whole list). **Nimbus** is Nimbus JOSE+JWT 10.11.1 (`com.nimbusds:nimbus-jose-jwt`, Apache 2.0) on the platform's JCA (Conscrypt): it parses the JWS and verifies RSA (PKCS #1 v1.5 and PSS, by Android's `SHA256withRSA/PSS` names where `RSASSA-PSS` is missing) and ECDSA on P-256/384/521. **iya** is this library's own code on BouncyCastle `org.bouncycastle:bcprov-jdk18on` 1.87 (the MIT-style Bouncy Castle Licence) through its lightweight API, plugged into Nimbus as a `JWSVerifier`: `ES256K`, EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and the composites. BouncyCastle is never registered as a JCA provider, so it does not touch the platform's providers or Android's own repackaged copy (`com.android.org.bouncycastle`); Nimbus is used without Google Tink, so its EdDSA and X25519 classes are never loaded. Android's providers have no ML-DSA, SLH-DSA, Ed448 or secp256k1, and Ed25519 only from API 33. Signing (`Signers.kt`) takes the same route: RSA and P-256/384/521 ECDSA through Nimbus's `RSASSASigner` and `ECDSASigner`, the rest on BouncyCastle. Decryption is in the [Encryption algorithms](#encryption-algorithms) section. Minimum Android API level 28 (minSdk 28).
 - **Interop:** `SignatureVectorTests` runs every JWS vector in `library/src/test/resources/sig-interop-vectors` (made by iya-sts's own signer) through `SSFReceiver.validateSet`: every valid one verifies and every corrupted one is refused (signature, payload, wrong key, and each composite half on its own). `testEveryAllowListedAlgorithmVerifiesAnIDTokenAndASET` signs an ID Token and a SET with every listed algorithm, and `testEveryAllowListedAlgorithmHasAPassingVector` fails if an algorithm in `asymmetricJWSAlgorithms` has no passing vector.
 
 ### Signed by the library
@@ -59,7 +59,7 @@ Every proof `DPoPSigningTests` makes, one per offered algorithm (and an `ath` pr
 
 TLS is the platform's (OkHttp over Conscrypt). The library decrypts encrypted ID Tokens and UserInfo responses (JWE, OpenID Connect Core section 10.2), and encrypts its own token cache at rest. It encrypts nothing it sends.
 
-**Decrypted by the library** (`JWE.kt`, `decryptJWE`; set up with `OIDCClientOptions.encryption = JWEDecryptionOptions(keys, …)`):
+**Decrypted by the library** (`JWE.kt`, `decryptJWE`; Nimbus parses every JWE but Integrated HPKE, which has no `enc`, and decrypts `RSA-OAEP-256`, the four `ECDH-ES` algs and every `enc`; ML-KEM and HPKE are this library's own code on BouncyCastle, plugged into Nimbus's `JWEDecrypter`: see [Providers](#providers); set up with `OIDCClientOptions.encryption = JWEDecryptionOptions(keys, …)`):
 
 | What | Key management (`alg`) | Content encryption (`enc`) | Refused | Config |
 |---|---|---|---|---|
@@ -78,3 +78,20 @@ Decryption keys are `JWEDecryptionKey`s: `JWEDecryptionKey.generate(alg)` makes 
 | Each cached value (tokens, `AccountManager`'s account list, and the private JWKs a `SoftwareKeyStore` or `JWEDecryptionKey.loadOrCreate` keeps) in `KeystoreTokenStore` (`AndroidKeystore.kt`) | A 256-bit AES key generated in the Android Keystore (`<package>.oidc-tokens-key` by default, `PURPOSE_ENCRYPT \| PURPOSE_DECRYPT`, `BLOCK_MODE_GCM`, no padding), never extractable | `AES/GCM/NoPadding`: a 12-byte IV the Keystore chooses, a 128-bit tag, the item's name as associated data; stored as base64url(IV \|\| ciphertext \|\| tag) in the app's private `SharedPreferences` | A value that fails to decrypt is ignored (logged), not returned | `KeystoreTokenStore(context, fileName, keyAlias)`. The default `MemoryTokenStore` keeps values in memory unencrypted |
 
 **Other cryptography:** PKCE `S256` (RFC 7636; an OP that lists `code_challenge_methods_supported` without `S256` is refused); `state`, `nonce` and the PKCE verifier are 32 bytes from `SecureRandom` (`randomToken`), and `state` is compared in constant time (`timingSafeEqual`); DPoP `ath` (SHA-256 of the access token) and `dpop_jkt` (RFC 7638 SHA-256 thumbprint of the DPoP key, `jwkThumbprint`; for an AKP key over `alg`, `kty`, `pub`); `at_hash` as in the table above.
+
+## Providers
+
+`library/src/main/kotlin/net/rcbj/oidccaep/crypto/AlgorithmTable.kt` is the one place a provider is chosen: one row per algorithm. **Nimbus** is Nimbus JOSE+JWT 10.11.1; **iya** is this library's own code, kept for what no released Nimbus does yet, behind the same interface (`JoseProvider`), so moving an algorithm is a change to its row once the interop vectors pass on the new release. The policy above both (the allow-lists, RSA of 2048 bits or more, keys chosen by `kid` from the JWKS, `none`, `crit`, `b64`, `zip`, `RSA1_5` and the rest refused, CBC only with `allowCbc`, the one decryption error and the random CEK after a failed unwrap) does not depend on the provider.
+
+| Algorithms | Use | Provider | Expected in |
+|---|---|---|---|
+| `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` `ES256` `ES384` `ES512` | JWS verify and sign | Nimbus | |
+| `ES256K` | JWS verify and sign | iya | Nimbus signs and verifies it only through a JCA provider with secp256k1, which JDK 16+ and Android do not have |
+| `EdDSA` (Ed25519 and Ed448), `Ed25519` | JWS verify and sign | iya | Nimbus's EdDSA needs Google Tink; Ed448 is in Nimbus 11.0 (unreleased) |
+| `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` | JWS verify and sign | iya | Nimbus 11.0 (unreleased; ML-DSA and AKP keys) |
+| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s`, the seven composites | JWS verify and sign | iya | not announced (draft names) |
+| `RSA-OAEP-256`, `ECDH-ES`, `ECDH-ES+A128KW` `+A192KW` `+A256KW` | JWE key management | Nimbus | |
+| `ML-KEM-*`, `HPKE-0` to `HPKE-16`, `HPKE-*-KE` | JWE key management | iya | not announced (drafts) |
+| `A128GCM` `A192GCM` `A256GCM` `A128CBC-HS256` `A192CBC-HS384` `A256CBC-HS512` | JWE content encryption | Nimbus | |
+
+`AlgorithmTableTest` holds the table: every algorithm the library verifies, signs or decrypts has one row, every Nimbus row is in the pinned Nimbus's own supported sets and reaches a Nimbus verifier, and every iya row names the release expected to add it. `ConcurrentProvidersTest` verifies and decrypts with both providers from threads started together. The interop vectors above (`SignatureVectorTests`, `JWETests`, `DPoPSigningTests`) run through the same route.

@@ -12,7 +12,7 @@ An OpenID Connect client library for **native Android apps**, written in Kotlin.
 - **Several accounts:** several people signed in to one app, with one active account.
 - **CAEP:** subscribing to the identity provider's Shared Signals stream, with one handler per CAEP event and a hook for your own logic. `CAEPEnabled` defaults to true. Set it to false to turn off CAEP and RISC: the receiver is not started, and `ssf.read` and `ssf.manage` are left out of the authorization request, so the app can sign in at an identity provider that does not implement Shared Signals.
 
-Everything is in the package `net.rcbj.oidccaep`. The library needs Android 9 (API 28) or later; its dependencies are kotlinx.coroutines, kotlinx.serialization-json, OkHttp and androidx.browser. The API follows the Swift library's, with Kotlin's conventions; [Android and macOS](android.md) lists every difference.
+Everything is in the package `net.rcbj.oidccaep`. The library needs Android 9 (API 28) or later; its dependencies are kotlinx.coroutines, kotlinx.serialization-json, OkHttp, androidx.browser, Nimbus JOSE+JWT and BouncyCastle. The API follows the Swift library's, with Kotlin's conventions; [Android and macOS](android.md) lists every difference.
 
 ## Install
 
@@ -30,7 +30,7 @@ dependencies {
 }
 ```
 
-Its dependencies (OkHttp, kotlinx.coroutines, kotlinx.serialization, `androidx.browser`) come with it. Each release is also a [GitHub Release](https://github.com/rcbj/android-oidc-caep-native-app/releases).
+Its dependencies (OkHttp, kotlinx.coroutines, kotlinx.serialization, `androidx.browser`, Nimbus JOSE+JWT and BouncyCastle) come with it. Each release is also a [GitHub Release](https://github.com/rcbj/android-oidc-caep-native-app/releases).
 
 ## Where to read
 

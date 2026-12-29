@@ -3,7 +3,11 @@
 
 package net.rcbj.oidccaep
 
+import com.nimbusds.jose.JWEObject
 import kotlinx.serialization.json.JsonObject
+import net.rcbj.oidccaep.crypto.AlgorithmTable
+import net.rcbj.oidccaep.crypto.Provider
+import net.rcbj.oidccaep.crypto.RoutedJWEDecrypter
 import org.bouncycastle.asn1.sec.SECObjectIdentifiers
 import org.bouncycastle.crypto.agreement.ECDHBasicAgreement
 import org.bouncycastle.crypto.agreement.X25519Agreement
@@ -21,7 +25,6 @@ import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.ECKeyGenerationParameters
 import org.bouncycastle.crypto.params.ECNamedDomainParameters
 import org.bouncycastle.crypto.params.ECPrivateKeyParameters
-import org.bouncycastle.crypto.params.ECPublicKeyParameters
 import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.MLKEMParameters
 import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters
@@ -32,20 +35,14 @@ import org.bouncycastle.crypto.params.X448PublicKeyParameters
 import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPublicKey
-import java.security.spec.MGF1ParameterSpec
 import java.security.spec.RSAKeyGenParameterSpec
 import java.security.spec.RSAPrivateCrtKeySpec
 import java.security.spec.RSAPublicKeySpec
 import javax.crypto.Cipher
-import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.OAEPParameterSpec
-import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
 
 // JWE decryption (RFC 7516) of what iya-sts encrypts to a client: ID Tokens and UserInfo responses. The wire formats
@@ -53,8 +50,10 @@ import javax.crypto.spec.SecretKeySpec
 // as iya-sts reads it for ML-KEM (KMAC256 KDF, `ek` header, 64-octet d || z seed), draft-ietf-jose-hpke-encrypt-22 for
 // HPKE, RFC 9180 for the classical HPKE suites and draft-ietf-hpke-pq / draft-ietf-hpke-hpke's one-stage SHAKE256 key
 // schedule for the post-quantum ones, with X-Wing and the ML-KEM/ECDH hybrids of draft-irtf-cfrg-concrete-hybrid-kems.
-// All of it is BouncyCastle's lightweight API (ML-KEM, X25519/X448, ECDH, KMAC, SHA-3, AES Key Wrap, ChaCha20-Poly1305,
-// RFC 9180 HPKE) and the platform's AES-GCM, AES-CBC and HMAC.
+// crypto/AlgorithmTable.kt chooses who runs each alg and enc: RSA-OAEP-256, ECDH-ES(+KW) and every enc (AES-GCM,
+// AES-CBC-HMAC-SHA2) run on Nimbus JOSE+JWT, which also parses the JWE; ML-KEM and HPKE (this file's primitives:
+// BouncyCastle's lightweight ML-KEM, X25519/X448, ECDH, KMAC, SHA-3, AES Key Wrap, ChaCha20-Poly1305, RFC 9180 HPKE)
+// run in crypto/IyaJoseProvider.kt.
 
 /** Every JWE `alg` this library can decrypt (OUTBOUND_SPEC section 1.2). RSA1_5 and RSA-OAEP (SHA-1) are refused. */
 public val jweKeyManagementAlgorithms: List<String> = listOf(
@@ -72,7 +71,7 @@ private val gcmEncs = mapOf("A128GCM" to 16, "A192GCM" to 24, "A256GCM" to 32)
 private val cbcEncs = mapOf("A128CBC-HS256" to 32, "A192CBC-HS384" to 48, "A256CBC-HS512" to 64)
 
 /** The CEK length of an `enc`, in octets. */
-private fun cekLength(enc: String): Int = gcmEncs[enc] ?: cbcEncs[enc] ?: throw JOSEError.NotSupported("Unsupported JWE enc $enc")
+internal fun cekLength(enc: String): Int = gcmEncs[enc] ?: cbcEncs[enc] ?: throw JOSEError.NotSupported("Unsupported JWE enc $enc")
 
 private val jweRandom = SecureRandom()
 
@@ -92,7 +91,7 @@ internal enum class MLKEM(val params: MLKEMParameters, val publicKeySize: Int, v
 }
 
 /** The direct ML-KEM JWE algs and their KEM; the +AxxxKW ones with their KEK length. */
-private val mlkemAlgs = mapOf(
+internal val mlkemAlgs: Map<String, Pair<MLKEM, Int>> = mapOf(
     "ML-KEM-512" to (MLKEM.ML_KEM_512 to 0), "ML-KEM-768" to (MLKEM.ML_KEM_768 to 0), "ML-KEM-1024" to (MLKEM.ML_KEM_1024 to 0),
     "ML-KEM-512+A128KW" to (MLKEM.ML_KEM_512 to 16), "ML-KEM-768+A192KW" to (MLKEM.ML_KEM_768 to 24), "ML-KEM-1024+A256KW" to (MLKEM.ML_KEM_1024 to 32),
 )
@@ -176,9 +175,6 @@ public class JWEDecryptionKey private constructor(
         is Material.EC -> if (alg == null) jweAlg in ecdhAlgs else jweAlg == alg
         else -> jweAlg == alg
     } && (alg == null || alg == jweAlg)
-
-    internal fun decrypt(jweAlg: String, header: JsonObject, encryptedKey: ByteArray, enc: String?): ByteArray =
-        unwrapCEK(material, jweAlg, header, encryptedKey, enc)
 
     public companion object {
         private val ecCurves = mapOf("P-256" to (SECObjectIdentifiers.secp256r1 to 32), "P-384" to (SECObjectIdentifiers.secp384r1 to 48),
@@ -342,19 +338,6 @@ private fun decryptionFailed(): JOSEError = JOSEError.DecryptionFailed()
 
 // MARK: - KDFs
 
-/** RFC 7518 section 4.6.2 Concat KDF (NIST SP 800-56A), SHA-256. */
-internal fun concatKDF(z: ByteArray, keyLength: Int, algorithmID: String, apu: ByteArray, apv: ByteArray): ByteArray {
-    val id = algorithmID.encodeToByteArray()
-    val otherInfo = u32(id.size) + id + u32(apu.size) + apu + u32(apv.size) + apv + u32(keyLength * 8)
-    val out = java.io.ByteArrayOutputStream()
-    var counter = 1
-    while (out.size() < keyLength) {
-        out.write(MessageDigest.getInstance("SHA-256").digest(u32(counter) + z + otherInfo))
-        counter++
-    }
-    return out.toByteArray().copyOf(keyLength)
-}
-
 /**
  * The ML-KEM JWE KDF (OUTBOUND_SPEC section 8.2): KMAC256 keyed with the shared secret over
  * `uint32be(len(AlgorithmID)) || AlgorithmID || uint32be(L * 8)`, empty customization, L octets.
@@ -368,7 +351,7 @@ internal fun mlkemKDF(sharedSecret: ByteArray, algorithmID: String, length: Int)
     return ByteArray(length).also { kmac.doFinal(it, 0, length) }
 }
 
-private fun aesUnwrap(kek: ByteArray, wrapped: ByteArray): ByteArray {
+internal fun aesUnwrap(kek: ByteArray, wrapped: ByteArray): ByteArray {
     val engine = RFC3394WrapEngine(AESEngine.newInstance())
     engine.init(false, KeyParameter(kek))
     return engine.unwrap(wrapped, 0, wrapped.size)
@@ -441,7 +424,7 @@ internal object HybridKEM {
 // MARK: - HPKE
 
 /** The HPKE `info` of the key-encryption form: "JOSE-HPKE rcpt" || 0xFF || enc || 0xFF (draft-ietf-jose-hpke-encrypt-22). */
-private fun hpkeRecipientInfo(enc: String): ByteArray =
+internal fun hpkeRecipientInfo(enc: String): ByteArray =
     "JOSE-HPKE rcpt".encodeToByteArray() + byteArrayOf(0xff.toByte()) + enc.encodeToByteArray() + byteArrayOf(0xff.toByte())
 
 /** AEAD Open for the HPKE AEADs: AES-128-GCM (1), AES-256-GCM (2), ChaCha20-Poly1305 (3). */
@@ -466,7 +449,7 @@ private fun aeadOpen(aead: Int, key: ByteArray, nonce: ByteArray, aad: ByteArray
  * and for the post-quantum ones the KEM's Decap with the one-stage SHAKE256 key schedule of draft-ietf-hpke-hpke
  * (`CombineSecrets_OneStage`, `LabeledDerive`).
  */
-private fun hpkeOpen(suite: HPKESuite, material: JWEDecryptionKey.Material, enc: ByteArray, info: ByteArray, aad: ByteArray, ct: ByteArray): ByteArray {
+internal fun hpkeOpen(suite: HPKESuite, material: JWEDecryptionKey.Material, enc: ByteArray, info: ByteArray, aad: ByteArray, ct: ByteArray): ByteArray {
     if (enc.size != suite.kem.encSize) throw decryptionFailed()
     if (!suite.kem.isPostQuantum) {
         val hpke = HPKE(HPKE.mode_base, suite.kem.id.toShort(), suite.kdf.toShort(), suite.aead.toShort())
@@ -507,84 +490,12 @@ private fun hpkeOpen(suite: HPKESuite, material: JWEDecryptionKey.Material, enc:
 
 // MARK: - Key management
 
-/** The CEK for one JWE, or (for integrated HPKE) the plaintext itself: see [decryptJWE]. */
-private fun unwrapCEK(material: JWEDecryptionKey.Material, alg: String, header: JsonObject, encryptedKey: ByteArray, enc: String?): ByteArray {
-    if (alg == "RSA-OAEP-256") {
-        val m = material as? JWEDecryptionKey.Material.RSA ?: throw decryptionFailed()
-        return Cipher.getInstance("RSA/ECB/OAEPPadding").run {
-            init(Cipher.DECRYPT_MODE, m.key, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
-            doFinal(encryptedKey)
-        }
-    }
-    ecdhAlgs[alg]?.let { kekLength ->
-        val m = material as? JWEDecryptionKey.Material.EC ?: throw decryptionFailed()
-        val epk = header["epk"].objectValue ?: throw decryptionFailed()
-        if (epk.string("kty") != "EC" || epk.string("crv") != m.crv) throw decryptionFailed()
-        val x = epk.string("x")?.let(Base64URL::decode) ?: throw decryptionFailed()
-        val y = epk.string("y")?.let(Base64URL::decode) ?: throw decryptionFailed()
-        if (x.size != m.size || y.size != m.size) throw decryptionFailed()
-        val domain = m.key.parameters
-        val point = try { domain.validatePublicPoint(domain.curve.decodePoint(byteArrayOf(0x04) + x + y)) } catch (e: Exception) { throw decryptionFailed() }
-        val z = fixedOctets(ECDHBasicAgreement().apply { init(m.key) }.calculateAgreement(ECPublicKeyParameters(point, domain)), m.size)
-        val apu = header.string("apu")?.let { Base64URL.decode(it) ?: throw decryptionFailed() } ?: ByteArray(0)
-        val apv = header.string("apv")?.let { Base64URL.decode(it) ?: throw decryptionFailed() } ?: ByteArray(0)
-        return if (kekLength == 0) {
-            if (encryptedKey.isNotEmpty()) throw decryptionFailed()
-            concatKDF(z, cekLength(enc!!), enc, apu, apv)
-        } else {
-            aesUnwrap(concatKDF(z, kekLength, alg, apu, apv), encryptedKey)
-        }
-    }
-    mlkemAlgs[alg]?.let { (kem, kekLength) ->
-        val m = material as? JWEDecryptionKey.Material.KEM ?: throw decryptionFailed()
-        if (m.kem != kem) throw decryptionFailed()
-        val ct = header.string("ek")?.let(Base64URL::decode) ?: throw decryptionFailed()
-        if (ct.size != kem.ciphertextSize) throw decryptionFailed()
-        val ss = MLKEMExtractor(m.key).extractSecret(ct)
-        return if (kekLength == 0) {
-            if (encryptedKey.isNotEmpty()) throw decryptionFailed()
-            mlkemKDF(ss, enc!!, cekLength(enc))
-        } else {
-            aesUnwrap(mlkemKDF(ss, alg, kekLength), encryptedKey)
-        }
-    }
-    val (suite, ke) = HPKESuite.of(alg) ?: throw decryptionFailed()
-    if (!ke) throw decryptionFailed() // integrated HPKE is opened in decryptJWE
-    val ek = header.string("ek")?.let(Base64URL::decode) ?: throw decryptionFailed()
-    return hpkeOpen(suite, material, ek, hpkeRecipientInfo(enc!!), ByteArray(0), encryptedKey)
-}
+// The key management of every alg but integrated HPKE is chosen by crypto/AlgorithmTable.kt and run by
+// crypto/RoutedJWEDecrypter: RSA-OAEP-256 and ECDH-ES(+KW) on Nimbus, ML-KEM and HPKE-n-KE in crypto/IyaJoseProvider.kt.
 
 /** Opens integrated HPKE (`HPKE-n`): the JWE Encrypted Key is the encapsulated key, the ciphertext carries the tag. */
 internal fun JWEDecryptionKey.openIntegrated(suite: HPKESuite, encapsulated: ByteArray, protectedB64: String, ciphertext: ByteArray): ByteArray =
     hpkeOpen(suite, material, encapsulated, ByteArray(0), protectedB64.encodeToByteArray(), ciphertext)
-
-// MARK: - Content
-
-/** Decrypts JWE content (RFC 7518 sections 5.2 and 5.3) with [cek]; AAD is ASCII(b64u(protected header)). */
-private fun decryptContent(enc: String, cek: ByteArray, iv: ByteArray, ciphertext: ByteArray, tag: ByteArray, aad: ByteArray): ByteArray {
-    if (cek.size != cekLength(enc)) throw decryptionFailed()
-    gcmEncs[enc]?.let {
-        if (iv.size != 12 || tag.size != 16) throw decryptionFailed()
-        return Cipher.getInstance("AES/GCM/NoPadding").run {
-            init(Cipher.DECRYPT_MODE, SecretKeySpec(cek, "AES"), GCMParameterSpec(128, iv))
-            updateAAD(aad)
-            doFinal(ciphertext + tag)
-        }
-    }
-    // AES_CBC_HMAC_SHA2: MAC_KEY || ENC_KEY; the tag is the first half of HMAC(aad || iv || ciphertext || AL).
-    val half = cek.size / 2
-    if (iv.size != 16 || tag.size != half) throw decryptionFailed()
-    val al = ByteArray(8).also { val bits = aad.size.toLong() * 8; for (i in 0 until 8) it[i] = (bits ushr (56 - 8 * i)).toByte() }
-    val mac = Mac.getInstance("HmacSHA${half * 16}").run {
-        init(SecretKeySpec(cek.copyOfRange(0, half), "HmacSHA${half * 16}"))
-        doFinal(aad + iv + ciphertext + al)
-    }.copyOf(half)
-    if (!MessageDigest.isEqual(mac, tag)) throw decryptionFailed()
-    return Cipher.getInstance("AES/CBC/PKCS5Padding").run {
-        init(Cipher.DECRYPT_MODE, SecretKeySpec(cek.copyOfRange(half, cek.size), "AES"), IvParameterSpec(iv))
-        doFinal(ciphertext)
-    }
-}
 
 // MARK: - Decrypting a JWE
 
@@ -621,20 +532,36 @@ internal fun decryptJWE(token: String, keys: List<JWEDecryptionKey>, policy: JWE
     val kid = header.string("kid")
     val candidates = fitting.filter { it.kid == kid }.ifEmpty { fitting }
     if (candidates.isEmpty()) throw JOSEError.NoMatchingKey()
-    val aad = parts[0].encodeToByteArray()
-    for (key in candidates) {
-        val plaintext = try {
-            if (integrated != null) {
+    if (integrated != null) {
+        // Integrated HPKE has no enc, which Nimbus's JWEHeader requires: the one route that bypasses Nimbus's parser.
+        if (AlgorithmTable.jweAlg(alg) != Provider.IYA) throw decryptionFailed()
+        for (key in candidates) {
+            val plaintext = try {
                 if (iv.isNotEmpty() || tag.isNotEmpty()) throw decryptionFailed()
                 key.openIntegrated(integrated, encryptedKey, parts[0], ciphertext)
-            } else {
-                // A failed key unwrap continues with a random CEK, so it fails at the tag like any other (RFC 7516 section 11.5).
-                val e = enc!!
-                val cek = try { key.decrypt(alg, header, encryptedKey, e) } catch (x: Exception) { null }
-                    ?.takeIf { it.size == cekLength(e) } ?: ByteArray(cekLength(e)).also(jweRandom::nextBytes)
-                decryptContent(e, cek, iv, ciphertext, tag, aad)
+            } catch (e: Exception) {
+                null
             }
-        } catch (e: Exception) {
+            if (plaintext != null) return DecryptedJWE(header, plaintext)
+        }
+        throw decryptionFailed()
+    }
+    // The IV and tag sizes of the enc, checked as before, whichever provider decrypts.
+    val e = enc!!
+    if (e in gcmEncs) {
+        if (iv.size != 12 || tag.size != 16) throw decryptionFailed()
+    } else if (iv.size != 16 || tag.size != cekLength(e) / 2) {
+        throw decryptionFailed()
+    }
+    for (key in candidates) {
+        val plaintext = try {
+            // Nimbus parses the JWE and drives the decryption; RoutedJWEDecrypter picks the key management provider
+            // and continues with a random CEK on a failed unwrap (RFC 7516 section 11.5). A fresh object per key: a
+            // JWEObject holds its state.
+            val jwe = JWEObject.parse(token)
+            jwe.decrypt(RoutedJWEDecrypter(key, header, jweRandom))
+            jwe.payload.toBytes()
+        } catch (x: Exception) {
             null
         }
         if (plaintext != null) return DecryptedJWE(header, plaintext)

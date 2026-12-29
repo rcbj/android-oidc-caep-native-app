@@ -208,3 +208,20 @@ fun testEncryptJWE(plaintext: ByteArray, recipient: JsonObject, alg: String, enc
         }
     }
 }
+
+/**
+ * RFC 7518 section 4.6.2 Concat KDF (NIST SP 800-56A), SHA-256: the test encryptor's own, independent of the Nimbus
+ * one the library decrypts ECDH-ES with.
+ */
+internal fun concatKDF(z: ByteArray, keyLength: Int, algorithmID: String, apu: ByteArray, apv: ByteArray): ByteArray {
+    fun u32(n: Int): ByteArray = byteArrayOf((n ushr 24).toByte(), (n ushr 16).toByte(), (n ushr 8).toByte(), n.toByte())
+    val id = algorithmID.encodeToByteArray()
+    val otherInfo = u32(id.size) + id + u32(apu.size) + apu + u32(apv.size) + apv + u32(keyLength * 8)
+    val out = java.io.ByteArrayOutputStream()
+    var counter = 1
+    while (out.size() < keyLength) {
+        out.write(java.security.MessageDigest.getInstance("SHA-256").digest(u32(counter) + z + otherInfo))
+        counter++
+    }
+    return out.toByteArray().copyOf(keyLength)
+}
