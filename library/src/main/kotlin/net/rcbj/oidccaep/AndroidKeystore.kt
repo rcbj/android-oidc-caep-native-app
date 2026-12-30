@@ -12,6 +12,7 @@ import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.security.KeyFactory
@@ -166,6 +167,82 @@ public fun postQuantumDPoPKeyStore(context: Context, name: String = "${context.p
     SoftwareKeyStore(KeystoreTokenStore(context, fileName = "$name.keys", keyAlias = "$name.wrap"), name = "dpop-key")
 
 /**
+ * The token cache's keys in the Android Keystore: an AES-256-GCM key under [alias] and an HMAC-SHA-256 key under
+ * `"$alias.index"`, generated the first time, in StrongBox when the device has one (else the TEE), never exported.
+ * The Keystore chooses each envelope's nonce (it refuses a caller's IV), which the envelope records as usual.
+ *
+ * The constructor throws when the Keystore cannot hold the keys; [androidKeystoreCacheKeyProvider] is the version
+ * that never fails.
+ */
+public class AndroidKeystoreCacheKeyProvider(
+    public val alias: String = DEFAULT_CACHE_KEY_ALIAS,
+    preferStrongBox: Boolean = true,
+    context: Context? = null,
+) : CacheKeyProvider {
+    private val seal: CacheKeyProvider.CacheKey
+    private val index: SecretKey
+
+    init {
+        val ks = androidKeyStore()
+        val hasStrongBox = preferStrongBox && (context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) ?: true)
+        val aes = (ks.getKey(alias, null) as? SecretKey) ?: generate(KeyProperties.KEY_ALGORITHM_AES, hasStrongBox) { strongBox ->
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .apply { if (strongBox) setIsStrongBoxBacked(true) }
+                .build()
+        }
+        val indexAlias = "$alias.index"
+        index = (ks.getKey(indexAlias, null) as? SecretKey) ?: generate(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, hasStrongBox) { strongBox ->
+            KeyGenParameterSpec.Builder(indexAlias, KeyProperties.PURPOSE_SIGN)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .apply { if (strongBox) setIsStrongBoxBacked(true) }
+                .build()
+        }
+        // The kid names the alias, so it is the same after a relaunch; it says nothing about the key.
+        seal = CacheKeyProvider.CacheKey("aks-" + Base64URL.encode(sha256(alias).copyOf(6)), aes)
+    }
+
+    private fun generate(algorithm: String, strongBox: Boolean, spec: (Boolean) -> KeyGenParameterSpec): SecretKey {
+        val generator = KeyGenerator.getInstance(algorithm, ANDROID_KEYSTORE)
+        if (strongBox) {
+            try {
+                generator.init(spec(true))
+                return generator.generateKey()
+            } catch (e: StrongBoxUnavailableException) {
+                // No StrongBox after all: the TEE.
+            }
+        }
+        generator.init(spec(false))
+        return generator.generateKey()
+    }
+
+    /** Where the sealing key lives. */
+    public fun securityLevel(): KeySecurityLevel = securityLevelOf(seal.key)
+
+    override fun current(): CacheKeyProvider.CacheKey = seal
+    override fun byId(kid: String): SecretKey? = if (kid == seal.kid) seal.key else null
+    override fun indexKey(): SecretKey = index
+    override fun toString(): String = "AndroidKeystoreCacheKeyProvider[alias=$alias, keys=<redacted>]"
+
+    public companion object {
+        public const val DEFAULT_CACHE_KEY_ALIAS: String = "net.rcbj.oidccaep.token-cache"
+    }
+}
+
+/**
+ * The default token cache keys: [AndroidKeystoreCacheKeyProvider], made the first time a key is needed. Wherever that
+ * fails (no Keystore, as in a JVM or Robolectric unit test; a key that cannot be generated; a key that later stops
+ * working), it falls back silently to [CacheKeyProvider.random], an in-memory key for this process: entries sealed
+ * under the Keystore key then no longer open, which is no session.
+ */
+public fun androidKeystoreCacheKeyProvider(
+    alias: String = AndroidKeystoreCacheKeyProvider.DEFAULT_CACHE_KEY_ALIAS,
+    context: Context? = null,
+): CacheKeyProvider = FallbackCacheKeyProvider("Android Keystore $alias, or in memory") { AndroidKeystoreCacheKeyProvider(alias, true, context) }
+
+/**
  * Tokens (and an [AccountManager]'s account list) in the app's private storage, each value encrypted with AES-256-GCM
  * under a key held in the Android Keystore (the key never leaves it), with the item's name as associated data. They
  * survive relaunches, so every signed-in account stays signed in.
@@ -180,8 +257,16 @@ public class KeystoreTokenStore(
     public val fileName: String = "${context.packageName}.oidc-tokens",
     /** The Keystore alias of the encryption key. */
     public val keyAlias: String = "${context.packageName}.oidc-tokens-key",
+    /**
+     * The keys [TokenManager] and [AccountManager] seal entries with before this store encrypts them again: Keystore
+     * keys under `"$keyAlias.cache"`, so entries survive a relaunch. An entry no key here can open (the key was lost
+     * with a reinstall or a backup restored on another device, or the Keystore failed) is no session, and is kept;
+     * one whose tag fails under a key held here is deleted (docs/token-cache.md).
+     */
+    override val cacheKeyProvider: CacheKeyProvider? = androidKeystoreCacheKeyProvider("$keyAlias.cache", context.applicationContext),
 ) : TokenStore {
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(fileName, Context.MODE_PRIVATE)
+    private val casLock = synchronized(fileLocks) { fileLocks.getOrPut(fileName) { kotlinx.coroutines.sync.Mutex() } }
 
     /** Where the encryption key lives. */
     public suspend fun securityLevel(): KeySecurityLevel = withContext(Dispatchers.IO) { securityLevelOf(secretKey()) }
@@ -213,7 +298,11 @@ public class KeystoreTokenStore(
         }
     }
 
-    override suspend fun set(key: String, value: ByteArray): Unit = withContext(Dispatchers.IO) {
+    override suspend fun set(key: String, value: ByteArray): Unit = casLock.withLock { setUnlocked(key, value) }
+
+    override suspend fun delete(key: String): Unit = casLock.withLock { deleteUnlocked(key) }
+
+    private suspend fun setUnlocked(key: String, value: ByteArray): Unit = withContext(Dispatchers.IO) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         cipher.updateAAD(key.encodeToByteArray())
@@ -223,10 +312,30 @@ public class KeystoreTokenStore(
         }
     }
 
-    override suspend fun delete(key: String): Unit = withContext(Dispatchers.IO) {
+    private suspend fun deleteUnlocked(key: String): Unit = withContext(Dispatchers.IO) {
         prefs.edit().remove(key).commit()
         Unit
     }
 
+    /**
+     * Atomic against every other write ([set], [delete], compare-and-set) to this file in this process: one lock per
+     * file, so a sign-in written while a refresh runs is never overwritten by that refresh.
+     */
+    override suspend fun compareAndSet(key: String, expected: ByteArray?, next: ByteArray?): Boolean = casLock.withLock {
+        val current = get(key)
+        try {
+            if (!sameBytes(current, expected)) return@withLock false
+            if (next == null) deleteUnlocked(key) else setUnlocked(key, next)
+            true
+        } finally {
+            current?.fill(0)
+        }
+    }
+
     override val isPersistent: Boolean get() = true
+    override fun toString(): String = "KeystoreTokenStore[$fileName]"
+
+    private companion object {
+        val fileLocks = HashMap<String, kotlinx.coroutines.sync.Mutex>()
+    }
 }

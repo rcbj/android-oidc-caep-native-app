@@ -97,8 +97,18 @@ public data class AccountManagerOptions(
     public val onActivate: (suspend (Account, AccountAccess) -> Unit)? = null,
     /** Runs when an account stops being the active account (e.g. to stop polling its stream). */
     public val onDeactivate: (suspend (Account) -> Unit)? = null,
-    /** Runs before an account's tokens are deleted by sign-out or [AccountManager.end] (e.g. to delete its CAEP stream while its tokens still work). */
+    /**
+     * Runs before an account's tokens are deleted by sign-out or [AccountManager.end] (e.g. to delete its CAEP stream
+     * while its tokens still work). A throw from it is logged and does not stop the sign-out or the ending: the
+     * account's tokens are still removed and its status recorded.
+     */
     public val onLeave: (suspend (Account, AccountAccess) -> Unit)? = null,
+    /**
+     * The token cache's lifetimes and keys (docs/token-cache.md). The lifetimes apply to each account's tokens, not to
+     * the account list: an account whose tokens expired stays listed as `tokens-missing`, and [AccountManager.resume]
+     * signs it in again.
+     */
+    public val tokenCache: TokenCacheOptions = TokenCacheOptions(),
 )
 
 /** What a completed sign-in did. */
@@ -145,7 +155,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     }
 
     public val events: EventHub<Event> = EventHub()
-    public val tokens: TokenManager = TokenManager(client, options.store, options.refreshSkew)
+    public val tokens: TokenManager = TokenManager(client, options.store, options.refreshSkew, tokenCache = options.tokenCache)
+
+    /** The account list and the active account, sealed and slotted like the tokens; no lifetimes. */
+    private val listCache = TokenCache(options.store, TokenCache.NS_ACCOUNTS, options.tokenCache, lifetimes = false) {
+        client.options.now().toEpochMilli()
+    }
 
     private val dispatcher = actorDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -176,7 +191,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
         if (!restored) {
             restored = true
-            options.store.getJSON(options.storeKey)?.get("accounts").arrayValue?.let { list ->
+            removeLegacyEntries()
+            val stored = readList()
+            // A list that is there but does not open now (a Keystore failure, a provider without its kid) is kept:
+            // nothing is written over it until it opens (persist()).
+            if (stored == null && listCache.holds(options.storeKey)) listUnreadable = true
+            stored?.get("accounts").arrayValue?.let { list ->
                 accounts.clear()
                 for (item in list) item.objectValue?.let(Account::fromJson)?.let { accounts[it.key] = it }
             }
@@ -184,7 +204,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             accounts.entries.removeAll { it.value.status == Account.Status.SIGNED_OUT && (it.value.changedAt ?: Instant.EPOCH).isBefore(forgetBefore) }
             persist()
         }
-        val remembered = options.store.get(activeStoreKey)?.decodeToString()
+        val remembered = listCache.read(activeStoreKey)?.let { entry -> entry.data.decodeToString().also { entry.data.fill(0) } }
         if (remembered != null && accounts.containsKey(remembered)) {
             try { activateInternal(remembered) } catch (e: Exception) {
                 events.emit(Event.ActivationError(accounts[remembered], OIDCError.wrap(e)))
@@ -290,6 +310,8 @@ public class AccountManager(public val client: OIDCClient, internal val options:
                 claims = JsonObject(claims.filterKeys { it in profileClaims }), status = Account.Status.SIGNED_IN, lastUsedAt = now,
                 endedReason = null, changedAt = null)
             accounts[key] = account
+            // A sign-in after a security event: the person signed in again, so the event's outcome no longer applies.
+            pendingOutcomes.remove(key)
             tokens.set(key, tokenSet, schedule = false)
             persist()
             events.emit(if (added) Event.Added(account) else Event.Updated(account))
@@ -323,6 +345,14 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         mustGet(key)
         if (accounts[key]?.status == Account.Status.SIGNED_IN) {
             var ts = tokens.get(key)
+            // Decided from this first read only: tokens that are there but do not open now (the Keystore failed, a
+            // key the provider lacks) are kept with the account's status, and the activation fails (store_error).
+            // restore() and a sign-out's hand-over emit it as ActivationError; activate() throws it after
+            // reactivating the previous account. Tokens that opened and are expired with no refresh token go on to
+            // tokens-missing below, as before.
+            if (ts == null && runCatching { tokens.cache.holds(key) }.getOrDefault(false)) {
+                throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens cannot be read now; try again", code = "store_error")
+            }
             if (ts != null && ts.isExpired(options.refreshSkew, now)) {
                 ts = if (ts.refreshToken != null) tokens.refresh(key) else null
             }
@@ -339,7 +369,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             }
         }
         activeKeyValue = key
-        options.store.set(activeStoreKey, key.encodeToByteArray())
+        listCache.write(activeStoreKey, key.encodeToByteArray())
         if (accounts[key]?.status == Account.Status.SIGNED_IN) {
             accounts[key] = accounts[key]!!.copy(lastUsedAt = now)
             persist()
@@ -353,7 +383,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         val key = activeKeyValue ?: return
         tokens.unschedule(key)
         activeKeyValue = null
-        runCatching { options.store.delete(activeStoreKey) }
+        runCatching { listCache.remove(activeStoreKey) }
         val a = accounts[key]
         val hook = options.onDeactivate
         if (a != null && hook != null) hook(a)
@@ -370,11 +400,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public suspend fun signOut(key: String? = null, revoke: Boolean = true, endSession: Boolean = true, postLogoutRedirectURI: URI? = null): EndSessionRequest? {
         val (account, idToken, k) = serial {
             val k = key ?: activeKeyValue ?: throw OIDCError(OIDCError.Kind.GENERAL, "No account to sign out", code = "no_account")
-            val (account, idToken) = leave(k, Account.Status.SIGNED_OUT, revoke, null)
+            val left = leave(k, Account.Status.SIGNED_OUT, revoke, null)
             afterLeaving(k)
-            events.emit(Event.SignedOut(account))
+            events.emit(Event.SignedOut(left.account))
             events.emit(Event.Change)
-            Triple(account, idToken, k)
+            left.persistFailure?.let { throw it }
+            Triple(left.account, left.idToken, k)
         }
         if (!endSession) return null
         return client.createEndSessionRequest(idToken, postLogoutRedirectURI, if (idToken == null) options.loginHint(account) else null, jsonObjectOf("key" to k))
@@ -384,14 +415,18 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public suspend fun signOutAll(revoke: Boolean = true, endSession: Boolean = true, postLogoutRedirectURI: URI? = null): EndSessionRequest? {
         serial {
             val previous = activeKeyValue?.let { accounts[it] }
+            var failure: Exception? = null
             for (a in listNow()) {
                 if (a.status == Account.Status.SIGNED_IN || a.status == Account.Status.TOKENS_MISSING) {
-                    events.emit(Event.SignedOut(leave(a.key, Account.Status.SIGNED_OUT, revoke, null).first))
+                    val left = leave(a.key, Account.Status.SIGNED_OUT, revoke, null)
+                    events.emit(Event.SignedOut(left.account))
+                    if (failure == null) failure = left.persistFailure
                 }
             }
             if (activeKeyValue != null) deactivate()
             if (previous != null) events.emit(Event.Activated(null, accounts[previous.key]))
             events.emit(Event.Change)
+            failure?.let { throw it }
         }
         if (!endSession) return null
         return client.createEndSessionRequest(postLogoutRedirectURI = postLogoutRedirectURI, context = jsonObjectOf("all" to true))
@@ -405,11 +440,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public suspend fun end(key: String, reason: String? = null): Account? = serial {
         val a = accounts[key]
         if (a == null || (a.status != Account.Status.SIGNED_IN && a.status != Account.Status.TOKENS_MISSING)) return@serial a
-        val (account, _) = leave(key, Account.Status.ENDED, false, reason)
+        val left = leave(key, Account.Status.ENDED, false, reason)
         // During its onActivate the account is not active yet; activation sees the status when the hook returns.
         if (activating != key) afterLeaving(key)
-        events.emit(Event.Ended(account, reason))
+        events.emit(Event.Ended(left.account, reason))
         events.emit(Event.Change)
+        left.persistFailure?.let { throw it }
         accounts[key]
     }
 
@@ -422,7 +458,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         runCatching { tokens.delete(key) }
         if (activeKeyValue == key) {
             activeKeyValue = null
-            runCatching { options.store.delete(activeStoreKey) }
+            runCatching { listCache.remove(activeStoreKey) }
             events.emit(Event.Activated(null, a))
         }
         events.emit(Event.Forgotten(a))
@@ -452,16 +488,38 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     private fun mustGet(key: String): Account = accounts[key] ?: throw OIDCError(OIDCError.Kind.GENERAL, "No account $key", code = "no_account")
 
     /** Runs onLeave, drops the tokens and records the new status. */
-    private suspend fun leave(key: String, status: Account.Status, revoke: Boolean, reason: String?): Pair<Account, String?> {
+    /** What [leave] did: the account as it left, its ID token, and a failure to write the list (thrown after the events). */
+    private class Left(val account: Account, val idToken: String?, val persistFailure: Exception?)
+
+    private suspend fun leave(key: String, status: Account.Status, revoke: Boolean, reason: String?): Left {
         val a = mustGet(key)
         val cached = runCatching { tokens.get(key) }.getOrNull()
         val onLeave = options.onLeave
-        if (cached != null && onLeave != null) onLeave(a, AccountAccess { force -> tokens.getTokenSet(key, force) })
+        if (cached != null && onLeave != null) {
+            // The application's hook cannot keep an account signed in: a sign-out, or an account a security event
+            // ended, completes whatever it throws.
+            try {
+                onLeave(a, AccountAccess { force -> tokens.getTokenSet(key, force) })
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: onLeave threw; the account leaves all the same: ${e.javaClass.simpleName}")
+            }
+        }
         runCatching { tokens.delete(key, revoke) }
         setStatus(key, status)
         if (reason != null) accounts[key]?.let { accounts[key] = it.copy(endedReason = reason) }
-        persist()
-        return (accounts[key] ?: a).copy(status = status) to cached?.idToken
+        // The status has changed in memory whatever the store does: the caller emits its event first and throws this
+        // after, so an account is never ended without the Ended (or SignedOut) event that says so.
+        val failure = try {
+            persist()
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e
+        }
+        return Left((accounts[key] ?: a).copy(status = status), cached?.idToken, failure)
     }
 
     /** When the account that left was the active one, the most recently added signed-in account takes over. */
@@ -509,12 +567,341 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
     }
 
-    /** Writes the account list. The snapshot is taken under the lock, so the last write is the latest list. */
+    /** The stored list could not be opened at restore: it is not written over until it opens. */
+    @Volatile private var listUnreadable = false
+
+    /**
+     * Security events' outcomes for accounts (by key) while the list did not open: reason and status. Held in memory
+     * only, never persisted: if the process ends before the list opens, the outcome is lost, but the account's tokens
+     * were already removed, so the next activation lists it as `tokens-missing` and it signs in again.
+     */
+    private val pendingOutcomes = HashMap<String, Pair<String?, Account.Status>>()
+
+    /**
+     * Writes the account list. The snapshot is taken under the lock, so the last write is the latest list. While the
+     * stored list does not open, nothing is written: the accounts it holds would be lost. Once it opens, the accounts
+     * it lists that this manager does not know are added first.
+     */
     private suspend fun persist() {
         persistLock.withLock("accounts") {
+            if (listUnreadable) {
+                if (listCache.holds(options.storeKey)) {
+                    val stored = readList() ?: return@withLock
+                    serial {
+                        stored["accounts"].arrayValue?.forEach { item ->
+                            item.objectValue?.let(Account::fromJson)?.let { if (!accounts.containsKey(it.key)) accounts[it.key] = it }
+                        }
+                        // What security events decided while the list could not be read.
+                        for ((key, outcome) in pendingOutcomes) {
+                            val a = accounts[key] ?: continue
+                            if (a.status != Account.Status.SIGNED_IN && a.status != Account.Status.TOKENS_MISSING) continue
+                            setStatus(key, outcome.second)
+                            outcome.first?.let { reason -> accounts[key] = accounts[key]!!.copy(endedReason = reason) }
+                        }
+                        pendingOutcomes.clear()
+                    }
+                }
+                listUnreadable = false
+            }
             val snapshot = serial { listNow() }
-            options.store.setJSON(options.storeKey, jsonObjectOf("accounts" to JsonArray(snapshot.map { it.toJson() })))
+            val bytes = jsonObjectOf("accounts" to JsonArray(snapshot.map { it.toJson() })).jsonBytes()
+            try { listCache.write(options.storeKey, bytes) } finally { bytes.fill(0) }
         }
+    }
+
+    private suspend fun readList(): JsonObject? {
+        val entry = listCache.read(options.storeKey) ?: return null
+        return try { parseJson(entry.data) as? JsonObject } catch (e: Exception) { null } finally { entry.data.fill(0) }
+    }
+
+    /**
+     * Entries written before the token cache (under the raw account keys, `accounts` and `active:accounts`) are
+     * removed: those accounts sign in once more (docs/token-cache.md, "Upgrading").
+     */
+    private suspend fun removeLegacyEntries() {
+        runCatching {
+            val legacy = options.store.getJSON(options.storeKey) ?: return@runCatching
+            legacy["accounts"].arrayValue?.forEach { item -> item.objectValue?.string("key")?.let { options.store.delete(it) } }
+            options.store.delete(options.storeKey)
+            options.store.delete(activeStoreKey)
+        }
+    }
+
+    // MARK: Shared Signals
+
+    /**
+     * Removes the cached tokens of the accounts a security event is about, through the store, when [receiver]
+     * delivers one of [revokingEvents], and adds the RISC ones to what the receiver's stream asks for. Call it for
+     * each receiver before you start it; without it, nothing changes. Your own
+     * handlers on the receiver still run.
+     *
+     * - CAEP `session-revoked` (by `sid` when the subject names a session, else every account of the subject) and
+     *   the RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` and
+     *   `identifier-changed`: the account is ended ([end]); it stays listed as `ended`.
+     * - CAEP `credential-change` and `token-claims-change`: the tokens are removed and the account is listed as
+     *   `tokens-missing`, so the next use signs in again ([resume]) and gets tokens with the new claims.
+     */
+    public fun attach(receiver: SSFReceiver): SSFReceiver {
+        // The RISC events it acts on are asked for only here, so a receiver nobody attached asks for what it always
+        // did (a changed default would make every existing receiver re-point its stream). Call attach before start():
+        // requestEvents refuses afterwards, before any handler is registered.
+        receiver.requestEvents(revokingEvents.filter { it.startsWith(RISC_EVENT_BASE) })
+        for (type in revokingEvents) receiver.onEvent(type) { event -> revokeFor(event) }
+        receiver.addPollHook { retryPending() }
+        return receiver
+    }
+
+    /**
+     * A revocation that failed here (store_error) is bounded per `jti`. The SET is left unacknowledged, for
+     * redelivery, for [failureWindowMs] (15 minutes) from its first failure; after that it is acknowledged and the
+     * revocation waits in [retries], which each poll works through ([retryPending]). It is put there at the FIRST
+     * failure already, because the receiver gives up on a SET after `maxDeliveryAttempts` (five by default, well
+     * inside the window) and acknowledges it without asking again. Every delivery after the first failure, and every
+     * retry, is bounded by min(iat, first failure): it removes only the accounts whose tokens were written at or
+     * before that bound plus [SIGN_IN_SLACK_MS], so a sign-in after the event is never undone by it; tokens whose
+     * time cannot be read count as covered. All of it is in memory only, like [pendingOutcomes]: a restart forgets
+     * it, and the transmitter's redelivery, or the tokens' own lifetimes, are what remain.
+     */
+    private class Retry(val event: SecurityEvent, val boundMs: Long, val seq: Long)
+
+    /** First failure (ms) per jti, oldest first, at most [failureCap]. */
+    private val firstFailure = LinkedHashMap<String, Long>()
+    /** Jtis evicted from [firstFailure]: past the bound for good, never a fresh window. At most [failureCap]. */
+    private val pastBound = LinkedHashSet<String>()
+    /**
+     * Revocations waiting to be retried, by jti, at most [retryCap]. Kept in the order to try them: one that fails
+     * goes to the back, which is the rotating cursor ([retryPending]). Its age is [Retry.seq].
+     */
+    private val retries = LinkedHashMap<String, Retry>()
+    private var retrySeq = 0L
+
+    internal var failureWindowMs: Long = 15 * 60_000L
+    internal var failureCap: Int = 10_000
+    internal var retryCap: Int = 10_000
+    internal var retryBudgetEntries: Int = 100
+    internal var retryBudgetMs: Long = 2_000
+    internal suspend fun pendingRetries(): List<String> = serial { retries.keys.toList() }
+
+    /** What [attach] acts on for one event. Returns the keys of the accounts whose tokens were removed. */
+    internal suspend fun revokeFor(event: SecurityEvent): List<String> {
+        val subject = event.subject ?: return emptyList()
+        val jti = event.jti
+        val earlier = serial { firstFailure[jti] ?: if (jti in pastBound) 0L else null }
+        val bound = earlier?.let { boundFor(event, it) }
+        try {
+            val removed = applyRevocation(event, subject, bound)
+            serial {
+                firstFailure.remove(jti)
+                retries.remove(jti)
+            }
+            return removed
+        } catch (e: OIDCError) {
+            if (e.code != "store_error") throw e
+            val nowMs = now.toEpochMilli()
+            val (first, past) = serial { noteFailure(jti, nowMs, (event.iat * 1000).toLong()) }
+            serial { addRetry(jti, Retry(event, boundFor(event, first), retrySeq++)) }
+            if (!past) throw e
+            OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: a security event could not be applied within its window; it is acknowledged and retried on each poll (jti $jti)")
+            return emptyList()
+        }
+    }
+
+    /** min(iat, first failure); a first failure not known (an evicted jti) or no iat leaves the other. */
+    private fun boundFor(event: SecurityEvent, firstMs: Long): Long {
+        val iatMs = (event.iat * 1000).toLong()
+        return when {
+            iatMs <= 0 -> if (firstMs > 0) firstMs else now.toEpochMilli()
+            firstMs <= 0 -> iatMs
+            else -> minOf(iatMs, firstMs)
+        }
+    }
+
+    /**
+     * Records a failure; returns its first failure (0 when evicted earlier) and whether it is past the window. A SET
+     * issued more than the window ago is past it whatever was recorded, so a jti forgotten by both [firstFailure]
+     * and [pastBound] still gets no fresh window; one without an `iat` relies on the record alone.
+     */
+    private fun noteFailure(jti: String, nowMs: Long, iatMs: Long): Pair<Long, Boolean> {
+        val oldIat = iatMs > 0 && nowMs - iatMs > failureWindowMs
+        if (jti in pastBound) return 0L to true
+        val first = firstFailure[jti]
+        if (first != null) return first to (oldIat || nowMs - first >= failureWindowMs)
+        firstFailure[jti] = nowMs
+        while (firstFailure.size > failureCap) {
+            val oldest = firstFailure.keys.first()
+            firstFailure.remove(oldest)
+            pastBound.add(oldest)
+            while (pastBound.size > failureCap) pastBound.remove(pastBound.first())
+        }
+        return nowMs to (oldIat || failureWindowMs <= 0)
+    }
+
+    private fun addRetry(jti: String, retry: Retry) {
+        val had = retries[jti]
+        // The bound is fixed by the first failure: a later one never widens it.
+        retries[jti] = if (had != null && had.boundMs <= retry.boundMs) had else retry
+        while (retries.size > retryCap) {
+            val oldest = retries.entries.minByOrNull { it.value.seq }!!.key
+            retries.remove(oldest)
+            OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: the retry list is full; the oldest revocation was dropped (jti $oldest)")
+        }
+    }
+
+    /**
+     * One poll's share of [retries]: at most [retryBudgetEntries] entries or [retryBudgetMs], starting where the last
+     * poll stopped, so an entry that keeps failing cannot starve the rest. Logs once when the budget runs out.
+     */
+    internal suspend fun retryPending() {
+        val batch = serial { retries.entries.map { it.key to it.value } }
+        val began = System.nanoTime()
+        var done = 0
+        while (done < batch.size) {
+            if (done >= retryBudgetEntries || (System.nanoTime() - began) / 1_000_000 >= retryBudgetMs) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: the retry budget for this poll is used; ${batch.size - done} revocations wait for the next")
+                break
+            }
+            val (jti, retry) = batch[done]
+            done += 1
+            // Older than the tokens' absolute lifetime (30 days when it is off) plus the slack: every token its bound
+            // covers has expired since.
+            val lifetime = tokens.cache.absoluteLifetimeMs.let { if (it > 0) it else RETRY_MAX_AGE_MS }
+            if (now.toEpochMilli() - retry.boundMs > lifetime + SIGN_IN_SLACK_MS) {
+                serial {
+                    retries.remove(jti)
+                    firstFailure.remove(jti)
+                }
+                continue
+            }
+            val subject = retry.event.subject ?: continue
+            try {
+                applyRevocation(retry.event, subject, retry.boundMs)
+                serial {
+                    retries.remove(jti)
+                    firstFailure.remove(jti)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: retrying a revocation failed; it stays on the list (jti $jti): ${e.javaClass.simpleName}")
+                // To the back: the next poll starts with the entries not tried yet.
+                serial { retries.remove(jti)?.let { retries[jti] = it } }
+            }
+        }
+    }
+
+    /** Whether a bounded revocation covers [key]: its tokens were written at or before the bound (plus slack). */
+    private suspend fun coveredBy(key: String, boundMs: Long?): Boolean {
+        if (boundMs == null) return true
+        val created = runCatching { tokens.cache.read(key)?.let { e -> e.createdAt.also { e.data.fill(0) } } }.getOrNull()
+        return created == null || created <= 0 || created <= boundMs + SIGN_IN_SLACK_MS
+    }
+
+    private suspend fun applyRevocation(event: SecurityEvent, subject: JsonObject, bound: Long?): List<String> {
+        if (listUnreadable) return revokeWhileUnreadable(event, subject, bound)
+        // An account already ended whose tokens are still there (a removal that failed on an earlier delivery) is
+        // affected too: this delivery removes them.
+        val affected = accountsForSubject(subject).filter {
+            (it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING || tokensHeld(it.key)) &&
+                coveredBy(it.key, bound)
+        }
+        val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
+        // Every account is reported as it is ended (Ended, onLeave, its status persisted), before its tokens are
+        // removed, and stays in the list as ended. So a removal that fails cannot hide an account a redelivery
+        // would no longer find: the ones already reported are not reported again, and the one whose tokens are
+        // still there is affected again (above). The pass goes on past an account that fails (a store that
+        // refuses, an entry that does not open, which is removed by its slot all the same) and throws once at the
+        // end. A throw from onLeave is not a failure here: leave() logs it and the account ends all the same.
+        var failure: Exception? = null
+        for (a in affected) {
+            try {
+                if (event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE) dropTokens(a.key) else end(a.key, reason)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: ending an account for a security event failed; the event is left for redelivery: ${e.javaClass.simpleName}")
+                if (failure == null) failure = e
+            }
+            runCatching { tokens.delete(a.key) }
+        }
+        // The tokens must be gone: a removal that failed leaves the SET unacknowledged, for redelivery.
+        if (failure != null || affected.any { tokensHeld(it.key) }) {
+            throw OIDCError(OIDCError.Kind.GENERAL, "An account's tokens could not be removed; the event is left for redelivery", code = "store_error", cause = failure)
+        }
+        return affected.map { it.key }
+    }
+
+    /** Whether the store still holds something for [key]'s tokens; a store that cannot say counts as holding them. */
+    private suspend fun tokensHeld(key: String): Boolean = runCatching { tokens.cache.holds(key) }.getOrDefault(true)
+
+    /**
+     * The account list did not open, so the accounts an event names are not known here. An `iss_sub` subject (alone,
+     * or as a complex subject's `user`) still names its account key: its tokens are removed now, and its status is
+     * applied when the list opens ([persist]). Any other subject cannot be matched without the list: the handler
+     * throws, so the SET is not acknowledged and the transmitter sends it again.
+     */
+    private suspend fun revokeWhileUnreadable(event: SecurityEvent, subject: JsonObject, bound: Long?): List<String> {
+        val issSub = if (subject.string("format") == "complex") subject["user"].objectValue else subject
+        val iss = issSub?.string("iss")
+        val sub = issSub?.string("sub")
+        if (issSub?.string("format") != "iss_sub" || iss.isNullOrEmpty() || sub.isNullOrEmpty()) {
+            throw OIDCError(OIDCError.Kind.GENERAL, "The account list cannot be read yet; the event is left for redelivery", code = "store_error")
+        }
+        val key = accountKey(iss, sub)
+        if (!coveredBy(key, bound)) return emptyList()
+        val tokensOnly = event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE
+        val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
+        val known = serial { accounts[key] != null }
+        if (known) {
+            // An account this manager holds (signed in while the list could not be read) is ended, or loses its
+            // tokens, the usual way: hooks, events and the status all follow.
+            if (tokensOnly) dropTokens(key) else end(key, reason)
+        }
+        // The tokens must be gone: a removal that failed leaves the SET unacknowledged, for redelivery.
+        runCatching { tokens.delete(key) }
+        if (tokensHeld(key)) throw OIDCError(OIDCError.Kind.GENERAL, "The account's tokens could not be removed; the event is left for redelivery", code = "store_error")
+        if (!known) {
+            serial {
+                // A stronger outcome is never replaced by a weaker one: ended stays ended.
+                if (!tokensOnly || pendingOutcomes[key] == null) {
+                    pendingOutcomes[key] = if (tokensOnly) null to Account.Status.TOKENS_MISSING else reason to Account.Status.ENDED
+                }
+            }
+        }
+        return listOf(key)
+    }
+
+    /** The account's tokens are removed (not revoked); it is listed as `tokens-missing`. */
+    private suspend fun dropTokens(key: String) = serial {
+        runCatching { tokens.delete(key) }
+        if (accounts[key]?.status == Account.Status.SIGNED_IN) {
+            setStatus(key, Account.Status.TOKENS_MISSING)
+            // As in leave(): the event first, then a failure to write the list.
+            val failure = try {
+                persist()
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
+            events.emit(Event.Updated(accounts[key]!!))
+            events.emit(Event.Change)
+            failure?.let { throw it }
+        }
+    }
+
+    public companion object {
+        /** The events [attach] removes tokens on. */
+        private const val RISC_EVENT_BASE = "https://schemas.openid.net/secevent/risc/event-type/"
+
+        /** A bounded revocation also covers tokens written this long after its bound (clock skew). */
+        private const val SIGN_IN_SLACK_MS = 60_000L
+
+        /** How long a retry is kept when the tokens have no absolute lifetime: the default lifetime, 30 days. */
+        private const val RETRY_MAX_AGE_MS = 30L * 86_400_000L
+
+        public val revokingEvents: List<String> = listOf(CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
+            RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED)
     }
 }
 

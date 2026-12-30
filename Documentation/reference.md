@@ -47,7 +47,7 @@ These follow RFC 9700 (the OAuth 2.0 Security Best Current Practice), RFC 8252 (
 | **Audience-restricted tokens** | RFC 8707 resource indicators (`resource`) on the authorization, token and refresh requests. |
 | **Refresh tokens** | Rotation is handled. Concurrent refreshes of one key are merged into one request, so rotation stays safe. With DPoP, refresh tokens are sender-constrained, as RFC 9700 §2.2.2 recommends for public clients. A refreshed ID token must keep the original `iss`, `sub`, `aud` and `azp` (OIDC Core §12.2). A deletion waits for a refresh in flight, so revoked tokens are never written back. |
 | **Logout** | RP-Initiated Logout with its own single-use, expiring `state`, checked on return (`completeEndSession`, or `endSession(authenticator, request)` in the browser). `TokenManager.delete(key, revoke = true)` and `AccountManager.signOut` revoke the tokens (RFC 7009); `createEndSessionRequest` alone does not. |
-| **Token storage** | `KeystoreTokenStore` encrypts each value with AES-256-GCM under a key in the Android Keystore, with the item name as associated data, in the app's private `SharedPreferences`. The default store is `MemoryTokenStore`; an app passes the Keystore store, which needs a `Context`. A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `AccountManager` logs a warning when tokens go to persistent storage without DPoP. |
+| **Token storage** | Every entry is sealed (AES-256-GCM, a Keystore key by default, an in-memory key where the Keystore fails) under a hashed slot, with idle (24 h) and absolute (30 d) lifetimes checked at read ([The token cache](../docs/token-cache.md)). `KeystoreTokenStore` also encrypts each value with AES-256-GCM under a key in the Android Keystore, with the item name as associated data, in the app's private `SharedPreferences`. The default store is `MemoryTokenStore`; an app passes the Keystore store, which needs a `Context`. A token set's `claims` come only from a validated ID token; a stored record without them is never filled in by decoding the ID token. `AccountManager` logs a warning when tokens go to persistent storage without DPoP. |
 | **UserInfo** | The response `sub` must equal the ID token's: `expectedSub`, or by default the token set's ID token `sub` (OIDC Core §5.3.2). A signed UserInfo response is verified with an asymmetric algorithm (`userinfoSignedResponseAlg` pins one). |
 
 **Not included:**
@@ -171,6 +171,7 @@ The forms taking an authenticator are extension functions; each has a member for
 - **Statuses:** `SIGNED_IN`, `TOKENS_MISSING` (the cached tokens expired and can't be refreshed; `resume` gets new ones while the OP session lasts), `SIGNED_OUT` and `ENDED`. Past `maxAccounts` (default 10), the account that left longest ago is forgotten. If every account is signed in, a new sign-in is refused (`too_many_accounts`).
 - **Stream lifecycle.** A create refused with 409, or with 403 at the transmitter's limit (iya-sts `ssf.maxStreams`, 25), reuses one of the person's streams: the one whose `description` is this receiver's, else the first. Delete the stream on sign-out when the token holds `ssf.manage`; don't delete it when the app goes to the background or is killed, and keep its id for the next launch. iya-sts removes a poll stream nobody polls after `ssf.personStreamInactivityTimeoutS` (a day by default).
 - **Streams are per person.** iya-sts gives a stream created with a person's token to that person, and sends it only events about them. So each account keeps its own stream. The app polls only its active account's stream. A dormant account's stream keeps queueing at the transmitter, and `start(catchUp = true)` in `onActivate` acts on what it queued before the account is used.
+- **A hook that throws.** A throw from `onLeave` is logged, and the sign-out or the ending completes all the same: the tokens are removed and the status recorded.
 - **Hooks and `stop()`.** A handler that calls `end(key, reason)` runs `onLeave` and `onDeactivate` before it returns, and `SSFReceiver.stop()` waits for the poll that is running the handler. Don't call `stop()` directly in those hooks; launch it in a coroutine. The [guide](android-app-guide.md#wire-a-receiver-to-the-active-account) shows the pattern.
 - **Concurrency.** `AccountManager`, `TokenManager` and `SSFReceiver` each keep their state on a single-threaded dispatcher of their own, like a Swift actor: call them from any coroutine, and a hook that calls back into its manager does not deadlock.
 
@@ -315,7 +316,7 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 
 **`WebAuthenticator`** is a `fun interface` with `suspend fun authenticate(url: URI, callback: URI): URI`; implement it for another browser step.
 
-**`TokenManager(client, store, refreshSkew, autoRefresh, minRefreshDelay, retryDelay)`**:
+**`TokenManager(client, store, refreshSkew, autoRefresh, minRefreshDelay, retryDelay, tokenCache)`**:
 
 | Option | Default |
 |---|---|
@@ -324,6 +325,7 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 | `autoRefresh` | `true` |
 | `minRefreshDelay` | 1 s |
 | `retryDelay` | 5 s |
+| `tokenCache` | `TokenCacheOptions(idleTimeoutSec = 86400, absoluteLifetimeSec = 2592000, keyProvider = null)` |
 
 - `set(key, tokenSet, schedule)`, `get(key)`, `getTokenSet(key, forceRefresh)`, `getAccessToken(key, forceRefresh)`, `refresh(key)`, `schedule(key)`, `unschedule(key)`, `delete(key, revoke)`, `close()`
 - `events`: `TokenManager.Event.Refreshed(key, tokenSet)`, `RefreshError(key, error)`, `Expired(key)`, `Removed(key)`
@@ -333,6 +335,7 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 - `restore()`, `list()`, `get(key)`, `active()`, `activeKey()`, `identity(key)`, `accountsForSubject(subId)` (all `suspend`)
 - `signIn(opts)`, `chooseAccount(opts)`, `addAccount(opts)`, `resume(key, opts)`, `reauthenticate(key, opts)`, each also as an extension taking the authenticator; `handleCallback(callbackURL)` → `SignInResult(account, tokenSet, intent, added)`
 - `activate(key)`, `getTokenSet(forceRefresh)` and `refresh()` (the active account's only), `signOut(key, revoke, endSession, postLogoutRedirectURI)`, `signOut(key, authenticator, revoke)`, `signOutAll(revoke, endSession, postLogoutRedirectURI)`, `signOutAll(authenticator, revoke)`, `end(key, reason)`, `forget(key)`, `close()`
+- `attach(receiver)`: remove the tokens of the accounts a security event names (`AccountManager.revokingEvents`; [The token cache](../docs/token-cache.md))
 - `client`, `tokens` (its `TokenManager`), `events`: `AccountManager.Event.Added`, `Updated`, `Activated(account, previous)`, `Refreshed`, `SignedOut`, `Ended(account, reason)`, `Forgotten`, `ActivationError(account, error)`, `Change`
 - Also: `needsInteraction(error)`, `interactionRequiredErrors`, `accountKey(iss, sub)`
 
@@ -343,6 +346,7 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 | `refreshSkew` | 60 s |
 | `maxAccounts` | 10 |
 | `rememberSignedOutDays` | 30 |
+| `tokenCache` | `TokenCacheOptions()`: the lifetimes apply to tokens, not to the account list |
 | `loginHint` | `preferred_username`, else `email` |
 | `onActivate`, `onDeactivate`, `onLeave` | `null` |
 
@@ -389,7 +393,7 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 | Store | Kind | Notes |
 |---|---|---|
 | `KeystoreTokenStore(context, fileName, keyAlias)` | tokens | AES-256-GCM under an Android Keystore key (`<package>.oidc-tokens-key`), values in `SharedPreferences` (`<package>.oidc-tokens`). `securityLevel()`. |
-| `MemoryTokenStore()` | tokens | The default. Nothing persists. |
+| `MemoryTokenStore(cacheKeyProvider)` | tokens | The default. Nothing persists. Entries sealed under `androidKeystoreCacheKeyProvider()`. |
 | `AndroidKeystoreKeyStore(alias, preferStrongBox, context)` | DPoP key | ES256 (StrongBox first), ES384, ES512 (TEE); non-extractable. `securityLevel()` → `KeySecurityLevel` (`STRONGBOX`, `TRUSTED_ENVIRONMENT`, `SOFTWARE`, `UNKNOWN`). |
 | `preferredDPoPKeyStore(context, alias)` | DPoP key | An `AndroidKeystoreKeyStore` named `<package>.oidc-dpop`. |
 | `postQuantumDPoPKeyStore(context, name)` | DPoP key | A `SoftwareKeyStore` in a `KeystoreTokenStore` of its own: any of `dpopAlgorithms`, post-quantum included; the private JWK encrypted at rest under a Keystore AES key, decrypted into memory to sign. |
@@ -397,7 +401,7 @@ These are the `OIDCClientOptions` (a data class; `copy()` changes one):
 | `MemoryKeyStore()` | DPoP key | A software key for any of `dpopAlgorithms`; a new key every launch. The default. |
 | `MemoryTransactionStore()` | sign-ins in progress | The default. |
 
-Your own stores implement `TokenStore`, `DPoPKeyStore` or `TransactionStore`; your own networking implements `HttpTransport` (`suspend fun send(request: HttpRequest, timeoutSeconds: Double): HttpResponse`). `OkHttpTransport(trust, insecureSkipTLSVerification)` is the default; `TLSTrust(certificates, includeSystemRoots)` and `TLSTrust.fromPemOrDer(entries, includeSystemRoots)` describe extra anchors.
+Your own stores implement `TokenStore` (with `compareAndSet` and `cacheKeyProvider` to override), `DPoPKeyStore` or `TransactionStore`; the token cache's keys are a `CacheKeyProvider` (`CacheKeyProvider.random()`, `CacheKeyProvider.of(keys, currentKid, indexKey)`, `AndroidKeystoreCacheKeyProvider(alias, preferStrongBox, context)`, `androidKeystoreCacheKeyProvider(alias, context)`); your own networking implements `HttpTransport` (`suspend fun send(request: HttpRequest, timeoutSeconds: Double): HttpResponse`). `OkHttpTransport(trust, insecureSkipTLSVerification)` is the default; `TLSTrust(certificates, includeSystemRoots)` and `TLSTrust.fromPemOrDer(entries, includeSystemRoots)` describe extra anchors.
 
 **JOSE and helpers:** `DPoPKey`, `DPoPKeyStore`, `dpopAlgorithms`, `signingAlgorithms`, `htuOf(url)`, `JWSSigner`, `SoftwareSigner` (`generate(alg, curve)`, `fromJWK(jwk, alg)`, `fromPKCS8(der, alg)`, `privateJWK`), `SoftwareECSigner`, `JWEDecryptionKey` (`generate(alg, kid, curve)`, `fromJWK(jwk)`, `loadOrCreate(store, alg, name)`, `publicJWK`, `privateJWK`, `kid`, `alg`, `canDecrypt(alg)`), `JWEDecryptionOptions` (`jwks`, `registrationMetadata()`), `jweKeyManagementAlgorithms`, `jweContentEncryptionAlgorithms`, `signJWS`, `decodeProtectedHeader`, `decodeUnverifiedJWTPayload` (for display only), `jwkThumbprint`, `asymmetricJWSAlgorithms`, `supportedIDTokenAlgorithms`, `generateCodeVerifier()`, `codeChallengeS256(verifier)`, `randomToken(bytes)`, `Base64URL`, `FormParameters`; discovery: `discoverOpenIDProvider(metadataURL | issuer, …)`, `validateOpenIDProviderMetadata`, `discoverSSFTransmitter`, `oidcDiscoveryURL`, `wellKnownURLs`, `clearDiscoveryCache()`; JSON: `parseJson`, `jsonOf`, `jsonObjectOf`, `JsonObject.string(key)`, `JsonElement.jsonString(pretty)`, `emptyJsonObject`.
 

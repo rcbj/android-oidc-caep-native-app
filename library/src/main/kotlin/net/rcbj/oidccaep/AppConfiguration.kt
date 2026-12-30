@@ -40,6 +40,8 @@ import java.net.URI
  * | `TrustedCertificates` | array | no | PEM or DER files (or inline PEM) to trust for TLS: trust anchors or whole chains. Relative paths are asset names on Android |
  * | `TrustSystemRoots` | bool | no | Whether the system's roots still count beside `TrustedCertificates` (default `true`) |
  * | `InsecureSkipTLSVerification` | bool | no | Accept any TLS certificate from the provider. **Local test providers only** (default `false`) |
+ * | `tokenCache.idleTimeoutSec` | number | no | Cached tokens not used for this long are removed (default 86400; 0 = off) |
+ * | `tokenCache.absoluteLifetimeSec` | number | no | Cached tokens older than this since sign-in are removed (default 2592000; 0 = off) |
  */
 public data class OIDCAppConfiguration(
     public val metadataURL: URI,
@@ -59,6 +61,8 @@ public data class OIDCAppConfiguration(
     public val insecureSkipTLSVerification: Boolean = false,
     /** Extra certificates to trust for TLS (`TrustedCertificates`, `TrustSystemRoots`). */
     public val tlsTrust: TLSTrust? = null,
+    /** The token cache's lifetimes (`tokenCache.idleTimeoutSec`, `tokenCache.absoluteLifetimeSec`); pass it to [AccountManagerOptions.tokenCache]. */
+    public val tokenCache: TokenCacheOptions = TokenCacheOptions(),
 ) {
     /** The configured scope string (`openid profile email`), or null when `Scopes` is empty. */
     public val scope: String? get() = if (scopes.isEmpty()) null else scopes.joinToString(" ")
@@ -166,10 +170,17 @@ public data class OIDCAppConfiguration(
                 else try { readFile(entry) } catch (e: Exception) { throw OIDCError.usage("Could not read the trusted certificate file $entry: ${e.message}") }
             }, bool("TrustSystemRoots", true))
 
+            fun seconds(key: String, default: Long): Long {
+                val v = d[key] ?: return default
+                return v.longValue?.takeIf { it >= 0 } ?: throw OIDCError.usage("$key must be a whole number of seconds, 0 or more")
+            }
+            val tokenCache = TokenCacheOptions(seconds("tokenCache.idleTimeoutSec", TokenCacheOptions.DEFAULT_IDLE_TIMEOUT_SEC),
+                seconds("tokenCache.absoluteLifetimeSec", TokenCacheOptions.DEFAULT_ABSOLUTE_LIFETIME_SEC))
+
             return OIDCAppConfiguration(metadataURL, clientID, list("Scopes"), redirectURI, url("PostLogoutRedirectURI", false), list("Resource"),
                 bool("DPoP", true), par ?: PARMode.AUTO, string("IDTokenSignedResponseAlg"), string("ACRValues"),
                 bool("PrefersEphemeralWebBrowserSession", false), string("SSFTransmitterIssuer"), bool("CAEPEnabled", true),
-                bool("InsecureSkipTLSVerification", false), tlsTrust)
+                bool("InsecureSkipTLSVerification", false), tlsTrust, tokenCache)
         }
     }
 }
