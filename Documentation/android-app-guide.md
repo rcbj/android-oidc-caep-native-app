@@ -72,7 +72,7 @@ dependencies {
 }
 ```
 
-The library's own dependencies (OkHttp, kotlinx.coroutines, kotlinx.serialization and `androidx.browser`) come with it through its POM. Versions are semantic-version tags on `main`, each with a GitHub Release, and every release is on Maven Central. While the version is 0.x, a new minor version may change the API.
+The library's own dependencies (OkHttp, kotlinx.coroutines, kotlinx.serialization, `androidx.browser`, Nimbus JOSE+JWT for JWS and JWE, and BouncyCastle for the post-quantum algorithms) come with it through its POM. Versions are semantic-version tags on `main`, each with a GitHub Release, and every release is on Maven Central. While the version is 0.x, a new minor version may change the API.
 
 The library runs on API 28 and later. It brings the `INTERNET` permission and the `<queries>` entries Custom Tabs need on Android 11 and later through its manifest.
 

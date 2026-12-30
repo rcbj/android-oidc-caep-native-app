@@ -169,3 +169,18 @@ fun testSigner(alg: String): JWSSigner = when {
     Composite.of(alg) != null -> TestCompositeSigner(alg)
     else -> TestPQSigner(alg)
 }
+
+/**
+ * An RSASSA-PSS signer for SHA-256/384/512 with the platform's JCA, MGF1 over the same hash and a salt of the hash's
+ * size: the stub provider's own signer. (The library's was replaced by Nimbus's RSASSASigner.)
+ */
+internal fun pss(bits: String): java.security.Signature {
+    val hash = "SHA-$bits"
+    val spec = java.security.spec.PSSParameterSpec(hash, "MGF1", java.security.spec.MGF1ParameterSpec(hash), bits.toInt() / 8, 1)
+    return try {
+        java.security.Signature.getInstance("RSASSA-PSS").apply { setParameter(spec) }
+    } catch (e: Exception) {
+        // Android's Conscrypt names it by digest.
+        java.security.Signature.getInstance("SHA${bits}withRSA/PSS")
+    }
+}

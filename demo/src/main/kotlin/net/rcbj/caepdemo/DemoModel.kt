@@ -183,6 +183,7 @@ class DemoModel(application: Application) : AndroidViewModel(application) {
             val options = AccountManagerOptions(
                 store = tokenStore,
                 storeKey = "accounts:${c.issuer}:${c.clientID}",
+                tokenCache = cfg.tokenCache,
                 onActivate = { account, access ->
                     rememberProfile(account, access)
                     startCaep(account, access)

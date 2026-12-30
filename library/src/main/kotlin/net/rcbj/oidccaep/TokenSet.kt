@@ -56,6 +56,11 @@ public data class TokenSet(
         return e - effectiveSkew(skew) <= nowSeconds(now).toDouble()
     }
 
+    /** Never prints a token: the access, refresh and ID tokens are `<redacted>`, the claims and other members left out. */
+    override fun toString(): String =
+        "TokenSet(accessToken=<redacted>, tokenType=$tokenType, refreshToken=${if (refreshToken == null) "null" else "<redacted>"}, " +
+            "idToken=${if (idToken == null) "null" else "<redacted>"}, scope=$scope, expiresAt=$expiresAt, issuedAt=$issuedAt)"
+
     /** The token set as stored: the response's members, `expires_at`, `issued_at` and `claims`. */
     val json: JsonObject get() {
         val o = LinkedHashMap<String, JsonElement>(additional)
@@ -103,6 +108,10 @@ public data class TokenSet(
  *
  * [MemoryTokenStore] keeps nothing past the process. [KeystoreTokenStore] (Android) encrypts the values with a key in
  * the Android Keystore and keeps them in the app's private storage, so a relaunch keeps every signed-in account.
+ *
+ * The library never uses an identifier as a key here: [TokenManager] and [AccountManager] write each entry under a
+ * slot (an HMAC of the identifier) and, when there is a [cacheKeyProvider], as an AES-256-GCM envelope
+ * (docs/token-cache.md).
  */
 public interface TokenStore {
     public suspend fun get(key: String): ByteArray?
@@ -110,7 +119,34 @@ public interface TokenStore {
     public suspend fun delete(key: String)
     /** Whether values outlive the process. A persistent store without DPoP logs a warning. */
     public val isPersistent: Boolean get() = true
+
+    /**
+     * The keys the library seals this store's entries with. Default null: an application's store keeps its entries
+     * unsealed, as before, and the library logs one warning; set [TokenCacheOptions.keyProvider] (or override this)
+     * to seal them. [MemoryTokenStore] and [KeystoreTokenStore] have one.
+     */
+    public val cacheKeyProvider: CacheKeyProvider? get() = null
+
+    /**
+     * Replaces the value under [key] with [next] (or removes it, when [next] is null) only if it is still [expected]
+     * (null: absent). Returns whether it did.
+     *
+     * The default reads, compares and writes under one lock of this process: it is atomic against other callers of
+     * this method in this process, NOT against a plain [set] or another process. A store several processes share
+     * should implement it with its own conditional write. The built-in stores implement it atomically.
+     */
+    public suspend fun compareAndSet(key: String, expected: ByteArray?, next: ByteArray?): Boolean = defaultCasLock.withLock {
+        val current = get(key)
+        if (!sameBytes(current, expected)) return@withLock false
+        if (next == null) delete(key) else set(key, next)
+        true
+    }
 }
+
+private val defaultCasLock = Mutex()
+
+internal fun sameBytes(a: ByteArray?, b: ByteArray?): Boolean =
+    if (a == null || b == null) a == null && b == null else java.security.MessageDigest.isEqual(a, b)
 
 internal suspend fun TokenStore.getJSON(key: String): JsonObject? {
     val data = get(key) ?: return null
@@ -119,8 +155,16 @@ internal suspend fun TokenStore.getJSON(key: String): JsonObject? {
 
 internal suspend fun TokenStore.setJSON(key: String, value: JsonObject) = set(key, value.jsonBytes())
 
-/** Tokens in memory only: a relaunch means signing in again (or resuming silently with `prompt=none`). */
-public class MemoryTokenStore : TokenStore {
+/**
+ * Tokens in memory only: a relaunch means signing in again (or resuming silently with `prompt=none`).
+ *
+ * Its entries are sealed under [cacheKeyProvider]: by default an AES-256 key in the Android Keystore
+ * ([androidKeystoreCacheKeyProvider]), or, wherever the Keystore cannot be used (a JVM unit test, a device whose
+ * Keystore fails), a random key held only in this process's memory.
+ */
+public class MemoryTokenStore(
+    override val cacheKeyProvider: CacheKeyProvider? = androidKeystoreCacheKeyProvider(),
+) : TokenStore {
     private val mutex = Mutex()
     private val values = HashMap<String, ByteArray>()
     override suspend fun get(key: String): ByteArray? = mutex.withLock { values[key] }
@@ -128,6 +172,12 @@ public class MemoryTokenStore : TokenStore {
     override suspend fun delete(key: String): Unit = mutex.withLock { values.remove(key) }
     public suspend fun keys(): List<String> = mutex.withLock { values.keys.toList() }
     override val isPersistent: Boolean get() = false
+    override suspend fun compareAndSet(key: String, expected: ByteArray?, next: ByteArray?): Boolean = mutex.withLock {
+        if (!sameBytes(values[key], expected)) return@withLock false
+        if (next == null) values.remove(key) else values[key] = next
+        true
+    }
+    override fun toString(): String = "MemoryTokenStore"
 }
 
 /** One authorization request in progress: what the callback needs to check the response and redeem the code. */
@@ -145,6 +195,10 @@ public data class AuthorizationTransaction(
     /** When the request was created (seconds since 1970). */
     val createdAt: Double,
 ) {
+    /** Never prints the nonce or the PKCE verifier. */
+    override fun toString(): String =
+        "AuthorizationTransaction(state=<redacted>, nonce=<redacted>, codeVerifier=<redacted>, redirectURI=$redirectURI, issuer=$issuer, clientID=$clientID)"
+
     internal fun toJson(): JsonObject = jsonObjectOf("state" to state, "nonce" to nonce, "codeVerifier" to codeVerifier, "redirectURI" to redirectURI,
         "maxAge" to maxAge, "acrValues" to acrValues, "expectedSub" to expectedSub, "context" to context, "issuer" to issuer,
         "clientID" to clientID, "createdAt" to createdAt)
@@ -186,10 +240,18 @@ public interface TransactionStore {
     public suspend fun take(id: String): ByteArray?
     /** Removes transactions created before [cutoff] (abandoned sign-ins). */
     public suspend fun sweep(cutoff: Instant)
+
+    /**
+     * The keys the client seals transactions with; the store is keyed by a slot of the `state` either way. Default
+     * null: unsealed, as before, with one warning.
+     */
+    public val cacheKeyProvider: CacheKeyProvider? get() = null
 }
 
-/** Transactions in memory. */
-public class MemoryTransactionStore : TransactionStore {
+/** Transactions in memory, sealed under a random key held only in this process ([CacheKeyProvider.random]). */
+public class MemoryTransactionStore(
+    override val cacheKeyProvider: CacheKeyProvider? = CacheKeyProvider.random(),
+) : TransactionStore {
     private val mutex = Mutex()
     private val values = HashMap<String, Pair<ByteArray, Instant>>()
     override suspend fun set(id: String, value: ByteArray): Unit = mutex.withLock { values[id] = value to Instant.now() }

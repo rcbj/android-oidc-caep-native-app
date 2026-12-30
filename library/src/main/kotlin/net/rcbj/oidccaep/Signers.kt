@@ -4,6 +4,9 @@
 package net.rcbj.oidccaep
 
 import kotlinx.serialization.json.JsonObject
+import net.rcbj.oidccaep.crypto.AlgorithmTable
+import net.rcbj.oidccaep.crypto.Provider
+import net.rcbj.oidccaep.crypto.jcaECPrivateKey
 import org.bouncycastle.asn1.ASN1ObjectIdentifier
 import org.bouncycastle.asn1.ASN1Sequence
 import org.bouncycastle.asn1.DERBitString
@@ -44,7 +47,6 @@ import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
 import java.security.SecureRandom
-import java.security.Signature
 import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.RSAKeyGenParameterSpec
@@ -252,19 +254,25 @@ public class SoftwareSigner private constructor(
             fun b(v: BigInteger) = Base64URL.encode(unsigned(v))
             val priv = rsaPublicJWK(pub).with("d", b(key.privateExponent)).with("p", b(key.primeP)).with("q", b(key.primeQ))
                 .with("dp", b(key.primeExponentP)).with("dq", b(key.primeExponentQ)).with("qi", b(key.crtCoefficient))
-            val bits = alg.takeLast(3)
-            return SoftwareSigner(alg, rsaPublicJWK(pub), priv) { data ->
-                val s = if (alg.startsWith("PS")) pss(bits) else Signature.getInstance("SHA${bits}withRSA")
-                s.run { initSign(key as PrivateKey); update(data); sign() }
-            }
+            // RS* and PS* are Provider.STANDARD rows: Nimbus's RSASSASigner.
+            val jose = AlgorithmTable.jose(AlgorithmTable.jws(alg)!!)
+            return SoftwareSigner(alg, rsaPublicJWK(pub), priv) { data -> jose.sign(alg, key as PrivateKey, data) }
         }
 
         private fun ec(key: ECPrivateKeyParameters, c: SigningCurve): SoftwareSigner {
             val q = key.parameters.g.multiply(key.d).normalize()
             val pub = jsonObjectOf("kty" to "EC", "crv" to c.crv, "x" to Base64URL.encode(fixedWidth(q.affineXCoord.toBigInteger(), c.size)),
                 "y" to Base64URL.encode(fixedWidth(q.affineYCoord.toBigInteger(), c.size)))
-            val digest = { when (c.alg) { "ES384" -> SHA384Digest(); "ES512" -> org.bouncycastle.crypto.digests.SHA512Digest(); else -> SHA256Digest() } }
-            return SoftwareSigner(c.alg, pub, pub.with("d", Base64URL.encode(fixedWidth(key.d, c.size)))) { data ->
+            val privateJWK = pub.with("d", Base64URL.encode(fixedWidth(key.d, c.size)))
+            if (AlgorithmTable.jws(c.alg) == Provider.STANDARD) {
+                // ES256/384/512: Nimbus's ECDSASigner with the JCA form of the key.
+                val jcaKey = jcaECPrivateKey(key.d, c.crv)
+                val jose = AlgorithmTable.jose(Provider.STANDARD)
+                return SoftwareSigner(c.alg, pub, privateJWK) { data -> jose.sign(c.alg, jcaKey, data) }
+            }
+            // ES256K (Provider.IYA): Bouncy Castle's ECDSASigner, as before.
+            val digest = { SHA256Digest() }
+            return SoftwareSigner(c.alg, pub, privateJWK) { data ->
                 val d = digest()
                 val h = ByteArray(d.digestSize).also { d.update(data, 0, data.size); d.doFinal(it, 0) }
                 val (r, s) = ECDSASigner().run { init(true, ParametersWithRandom(key, signingRandom)); generateSignature(h) }

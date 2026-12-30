@@ -53,6 +53,8 @@ class StubOP : HttpTransport {
     @Volatile var dpopNonce = "nonce-1"
     @Volatile var authorizeError: String? = null
     @Volatile var mutateIDToken: ((MutableMap<String, JsonElement>) -> Unit)? = null
+    /** Rewrites the text of the authorization code grant's token response (for input a JsonObject cannot carry). */
+    @Volatile var rawTokenResponse: ((String) -> String)? = null
     @Volatile var refreshIDToken = true
     @Volatile var userinfoSub: String? = null
     /** Encrypts each issued ID token (the signed JWS goes in, a JWE comes out). */
@@ -63,6 +65,10 @@ class StubOP : HttpTransport {
     @Volatile var tokenDelay: Long = 0
     /** Like iya-sts's ssf.maxStreams: a create past it is refused with 403 access_denied. */
     @Volatile var maxStreams = 25
+    /** A stream GET answers without `events_requested`. */
+    @Volatile var omitEventsRequested = false
+    /** A stream PATCH is refused (500). */
+    @Volatile var refusePatch = false
 
     // What happened.
     var tokenRequests = 0; private set
@@ -248,7 +254,11 @@ class StubOP : HttpTransport {
                             return oauthError("invalid_grant")
                         }
                         if (issued.jkt != null && issued.jkt != jkt) return oauthError("invalid_dpop_proof")
-                        return json(issueTokens(issued.sub, issued.nonce, jkt, issued.scope, true))
+                        val tokens = issueTokens(issued.sub, issued.nonce, jkt, issued.scope, true)
+                        rawTokenResponse?.let { edit ->
+                            return HttpResponse(url, 200, mapOf("content-type" to "application/json"), edit(tokens.jsonString()).encodeToByteArray())
+                        }
+                        return json(tokens)
                     }
                     "refresh_token" -> {
                         refreshRequests += 1
@@ -294,11 +304,12 @@ class StubOP : HttpTransport {
                 authorizedGrant(request) ?: return oauthError("invalid_token", 401)
                 query.get("stream_id")?.let { id ->
                     val s = streams[id] ?: return oauthError("not_found", 404)
-                    return json(s)
+                    return json(if (omitEventsRequested) s.with("events_requested", null) else s)
                 }
                 return json(JsonArray(streams.values.toList()))
             }
             "PATCH" to "/ssf/streams" -> {
+                if (refusePatch) return oauthError("server_error", 500)
                 val id = body.string("stream_id")
                 val s = id?.let { streams[it] } ?: return oauthError("not_found", 404)
                 val merged = s + body

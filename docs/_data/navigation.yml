@@ -9,6 +9,7 @@
     - { title: Signature and encryption algorithms, url: /algorithms.html }
     - { title: Building a native Android app, url: /android-app-guide.html }
     - { title: API reference, url: /reference.html }
+    - { title: The token cache, url: /token-cache.html }
     - { title: API reference (Dokka), url: /api/ }
     - { title: Running the demo, url: /demo.html }
     - { title: Android and macOS, url: /android.html }

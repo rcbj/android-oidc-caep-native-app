@@ -105,7 +105,7 @@ public data class SSFReceiverConfiguration(
     public val authorization: SSFAuthorization? = null,
     /** Expected SET `aud`. Default: the `aud` in the stream configuration. */
     public val audience: List<String>? = null,
-    /** Default: every CAEP event type. */
+    /** Default: every CAEP event type. [AccountManager.attach] adds the RISC events it acts on. */
     public val eventsRequested: List<String> = CAEP.all,
     /** Use an existing stream instead of creating one. */
     public val streamID: String? = null,
@@ -171,6 +171,8 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
     private val anyHandlers = mutableListOf<SecurityEventHandler>()
     private val unhandledHandlers = mutableListOf<SecurityEventHandler>()
     private val errorHandlers = mutableListOf<SSFErrorHandler>()
+    /** Run at the start of every poll ([AccountManager.attach]'s retries); a throw is logged and the poll goes on. */
+    private val pollHooks = mutableListOf<suspend () -> Unit>()
     private val handlerLock = Any()
 
     /** Transmitter metadata, once discovered. */
@@ -196,6 +198,23 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
     private var flushWhenPollEnds = false
 
     private val now: Instant get() = configuration.now()
+
+    /** Event types [AccountManager.attach] asked for besides the configuration's, in the order asked. */
+    private val attachedEvents = LinkedHashSet<String>()
+
+    /** What a stream this receiver creates (or re-points) asks for: the configuration's, then what [requestEvents] added. */
+    public val eventsRequested: List<String>
+        get() = synchronized(attachedEvents) { configuration.eventsRequested + attachedEvents.filter { it !in configuration.eventsRequested } }
+
+    /**
+     * Adds event types to what a stream this receiver creates or re-points asks for ([eventsRequested]). Only before
+     * [start]: once the receiver has a stream it throws [IllegalStateException] (use [updateStream] then).
+     */
+    public fun requestEvents(types: Collection<String>): SSFReceiver {
+        check(stream == null) { "requestEvents (and AccountManager.attach) must be called before start(): this receiver already has a stream" }
+        synchronized(attachedEvents) { attachedEvents.addAll(types) }
+        return this
+    }
 
     private suspend fun <T> serial(body: suspend () -> T): T = withContext(dispatcher) { body() }
 
@@ -293,6 +312,24 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
         val id = configuration.streamID
         if (id != null) {
             stream = getStream(id)
+            // An existing stream asks for what it was created with. The events requestEvents added are added to it
+            // when it lacks any; nothing else about it changes (a stream nobody attached to is never re-pointed).
+            // A stream whose configuration does not say what it asks for is left as it is; a refused update is
+            // logged and the stream used as it was.
+            val added = synchronized(attachedEvents) { attachedEvents.toList() }
+            val has = stream?.get("events_requested").stringArrayValue
+            if (has == null && added.isNotEmpty()) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "SSFReceiver: stream $id does not say which event types it requests; the requested types are not added to it")
+            }
+            if (has != null && added.any { it !in has }) {
+                val current = stream
+                try {
+                    stream = updateStream(jsonObjectOf("events_requested" to has + added.filter { it !in has }))
+                } catch (e: OIDCError) {
+                    stream = current
+                    OIDCLog.log(OIDCLog.Level.WARNING, "SSFReceiver: could not add the requested event types to stream $id (${e.code ?: e.message}); it is used as it is")
+                }
+            }
         } else if (metadata?.get("configuration_endpoint") != null) {
             try {
                 stream = createStream()
@@ -301,7 +338,7 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
                 val existing = listStreams().filter { it.string("stream_id") != null }
                 val reuse = existing.firstOrNull { it.string("description") == configuration.description } ?: existing.firstOrNull() ?: throw e
                 stream = reuse
-                stream = updateStream(jsonObjectOf("delivery" to deliveryRequest, "events_requested" to configuration.eventsRequested))
+                stream = updateStream(jsonObjectOf("delivery" to deliveryRequest, "events_requested" to eventsRequested))
             }
         } else {
             throw OIDCError.ssf("Transmitter has no configuration_endpoint and no streamID was supplied")
@@ -339,7 +376,7 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
 
     /** Creates a stream with this receiver's delivery settings and requested events. */
     public suspend fun createStream(extra: JsonObject = emptyJsonObject): JsonObject = serial {
-        val body = jsonObjectOf("delivery" to deliveryRequest, "events_requested" to configuration.eventsRequested,
+        val body = jsonObjectOf("delivery" to deliveryRequest, "events_requested" to eventsRequested,
             "description" to configuration.description) + extra
         stream = mgmt("POST", endpoint("configuration_endpoint"), body).objectValue
         stream ?: emptyJsonObject
@@ -500,8 +537,21 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
         return result.getOrThrow()
     }
 
+    internal fun addPollHook(hook: suspend () -> Unit) {
+        synchronized(handlerLock) { pollHooks.add(hook) }
+    }
+
     private suspend fun pollOnce(): PollResult {
         val endpoint = pollEndpoint()
+        for (hook in synchronized(handlerLock) { pollHooks.toList() }) {
+            try {
+                hook()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "SSFReceiver: a poll hook failed: ${e.javaClass.simpleName}")
+            }
+        }
         val ack = pendingAcks.toList()
         pendingAcks.clear()
         val setErrs = LinkedHashMap(pendingErrs)
