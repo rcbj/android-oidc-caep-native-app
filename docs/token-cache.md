@@ -44,13 +44,13 @@ The cache tells two cases apart:
 
 ## A revocation that cannot be applied
 
-When a security event's tokens cannot be removed here (the store refuses, the account list does not open), `attach`'s handler throws and the SET is left unacknowledged, so the transmitter sends it again. This lasts at most 15 minutes from the event's first failure, tracked by `jti` for up to 10,000 SETs. A SET that drops out of that record counts as past its 15 minutes and is not given a new window.
+When a security event's tokens cannot be removed here (the store refuses, the account list does not open), `attach`'s handler throws and the SET is left unacknowledged, so the transmitter sends it again. This lasts at most 15 minutes from the event's first failure, tracked by `jti` for up to 10,000 SETs. A SET that drops out of that record, or that was issued (`iat`) more than 15 minutes ago, counts as past its 15 minutes and is not given a new window.
 
 After that, the SET is acknowledged and the revocation goes on a retry list of up to 10,000 entries. When the list is full, the oldest entry is dropped and logged. The revocation is put on the list at the first failure already, because the receiver stops asking for a SET after `maxDeliveryAttempts`.
 
 Each poll first retries at most 100 entries or 2 seconds' worth. It starts with the entries the last poll did not try, and logs once when that budget runs out.
 
-A redelivery or a retry removes only tokens written at or before min(`iat`, first failure) plus 60 seconds. So a sign-in after the event stays signed in. Tokens whose time cannot be read count as covered. The retry list is held in memory only.
+A redelivery or a retry removes only tokens written at or before min(`iat`, first failure) plus 60 seconds. So a sign-in after the event stays signed in. Tokens whose time cannot be read count as covered. An entry older than the absolute lifetime is dropped, because every token it covers has expired by then. The retry list is held in memory only.
 
 ## Upgrading
 

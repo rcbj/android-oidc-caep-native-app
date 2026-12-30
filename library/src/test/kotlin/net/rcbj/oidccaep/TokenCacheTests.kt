@@ -881,6 +881,106 @@ class TokenCacheRevocationTests {
         assertTrue(accounts.pendingRetries().isEmpty())
     }
 
+    /** A store whose writes fail for the slots named. */
+    private class FailingWrites : TokenStore {
+        val inner = PlainStore()
+        val failing: MutableSet<String> = Collections.synchronizedSet(HashSet())
+        override suspend fun get(key: String) = inner.get(key)
+        override suspend fun set(key: String, value: ByteArray) = if (key in failing) throw IllegalStateException("disk full") else inner.set(key, value)
+        override suspend fun delete(key: String) = inner.delete(key)
+        override val isPersistent: Boolean get() = false
+    }
+
+    @Test fun testAnAccountEndedWhileTheListCannotBeWrittenIsStillReported() = runBlocking {
+        val op = StubOP()
+        val store = FailingWrites()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        val ended = Collections.synchronizedList(mutableListOf<String>())
+        accounts.events.subscribe { if (it is AccountManager.Event.Ended) ended.add(it.account.key) }
+        store.failing.add(CacheSeal.slot(keys, TokenCache.NS_ACCOUNTS, "accounts"))
+        val revoked = setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-persist", Instant.now().epochSecond)
+        // The list could not be written: the SET is left for redelivery, and the account was still reported.
+        assertThrowsCode("store_error") { accounts.revokeFor(revoked) }
+        assertEquals(listOf(alice), ended.toList())
+        assertEquals(Account.Status.ENDED, accounts.get(alice)?.status)
+        assertNull(TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
+        // Redelivered once the store works: nothing is left to do, and nobody is reported twice.
+        store.failing.clear()
+        accounts.revokeFor(revoked)
+        assertEquals(listOf(alice), ended.toList())
+    }
+
+    @Test fun testASignOutWhileTheListCannotBeWrittenIsStillReported() = runBlocking {
+        val op = StubOP()
+        val store = FailingWrites()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        val out = Collections.synchronizedList(mutableListOf<String>())
+        accounts.events.subscribe { if (it is AccountManager.Event.SignedOut) out.add(it.account.key) }
+        store.failing.add(CacheSeal.slot(keys, TokenCache.NS_ACCOUNTS, "accounts"))
+        try {
+            accounts.signOut(alice, revoke = false, endSession = false)
+            fail("the failed write is thrown")
+        } catch (e: IllegalStateException) {
+            // The store's own error, after the event.
+        }
+        assertEquals(listOf(alice), out.toList())
+        assertEquals(Account.Status.SIGNED_OUT, accounts.get(alice)?.status)
+    }
+
+    @Test fun testASetIssuedMoreThanTheWindowAgoIsPastTheBoundAtItsFirstFailure() = runBlocking {
+        val op = StubOP()
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        store.failing.add(tokenSlot(keys, alice))
+        val old = setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-old", Instant.now().epochSecond - 16 * 60)
+        // First failure, but issued sixteen minutes ago: acknowledged at once, and left to the retries.
+        assertEquals(emptyList<String>(), accounts.revokeFor(old))
+        assertEquals(listOf("jti-old"), accounts.pendingRetries())
+        // Without an iat the window starts at the first failure, as before.
+        val undated = SecurityEvent(RISC.ACCOUNT_DISABLED, emptyJsonObject, jsonObjectOf("iss" to ISSUER, "jti" to "jti-undated",
+            "events" to jsonObjectOf(RISC.ACCOUNT_DISABLED to emptyJsonObject), "sub_id" to Subject.issSub(ISSUER, "user-1")), "")
+        assertThrowsCode("store_error") { accounts.revokeFor(undated) }
+    }
+
+    @Test fun testARetryOlderThanTheAbsoluteLifetimeIsDropped() = runBlocking {
+        val op = StubOP()
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store,
+            tokenCache = TokenCacheOptions(absoluteLifetimeSec = 3600, keyProvider = keys))).restore()
+        accounts.failureWindowMs = 0
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        store.failing.add(tokenSlot(keys, alice))
+        val now = Instant.now().epochSecond
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-stale", now - 7200))
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-fresh", now))
+        assertEquals(listOf("jti-stale", "jti-fresh"), accounts.pendingRetries())
+        accounts.retryPending()
+        // The stale one is dropped without a try; the fresh one failed and stays.
+        assertEquals(listOf("jti-fresh"), accounts.pendingRetries())
+    }
+
+    @Test fun testAReplaceKeepsAnUnknownCreationTimeUnknown() = runBlocking {
+        val store = PlainStore(CacheKeyProvider.random())
+        val cache = TokenCache(store, TokenCache.NS_TOKENS, TokenCacheOptions(), lifetimes = true) { System.currentTimeMillis() }
+        val slot = cache.slot("acct")
+        // An entry whose creation time is not recorded.
+        val body = jsonObjectOf("createdAt" to 0, "lastUsedAt" to System.currentTimeMillis(), "data" to Base64URL.encode("one".encodeToByteArray())).jsonBytes()
+        store.set(slot, CacheSeal.seal(store.cacheKeyProvider!!, TokenCache.NS_TOKENS, slot, body).encodeToByteArray())
+        val read = cache.read("acct")!!
+        assertEquals(0L, read.createdAt)
+        assertTrue(cache.replace(read, "two".encodeToByteArray()))
+        val again = cache.read("acct")!!
+        assertEquals("two", again.data.decodeToString())
+        assertEquals(0L, again.createdAt)
+    }
+
     @Test fun testActivationOfExpiredTokensWithoutARefreshTokenIsTokensMissing() = runBlocking {
         val op = StubOP()
         val store = PlainStore()

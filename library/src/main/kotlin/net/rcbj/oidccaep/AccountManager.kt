@@ -400,11 +400,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public suspend fun signOut(key: String? = null, revoke: Boolean = true, endSession: Boolean = true, postLogoutRedirectURI: URI? = null): EndSessionRequest? {
         val (account, idToken, k) = serial {
             val k = key ?: activeKeyValue ?: throw OIDCError(OIDCError.Kind.GENERAL, "No account to sign out", code = "no_account")
-            val (account, idToken) = leave(k, Account.Status.SIGNED_OUT, revoke, null)
+            val left = leave(k, Account.Status.SIGNED_OUT, revoke, null)
             afterLeaving(k)
-            events.emit(Event.SignedOut(account))
+            events.emit(Event.SignedOut(left.account))
             events.emit(Event.Change)
-            Triple(account, idToken, k)
+            left.persistFailure?.let { throw it }
+            Triple(left.account, left.idToken, k)
         }
         if (!endSession) return null
         return client.createEndSessionRequest(idToken, postLogoutRedirectURI, if (idToken == null) options.loginHint(account) else null, jsonObjectOf("key" to k))
@@ -414,14 +415,18 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public suspend fun signOutAll(revoke: Boolean = true, endSession: Boolean = true, postLogoutRedirectURI: URI? = null): EndSessionRequest? {
         serial {
             val previous = activeKeyValue?.let { accounts[it] }
+            var failure: Exception? = null
             for (a in listNow()) {
                 if (a.status == Account.Status.SIGNED_IN || a.status == Account.Status.TOKENS_MISSING) {
-                    events.emit(Event.SignedOut(leave(a.key, Account.Status.SIGNED_OUT, revoke, null).first))
+                    val left = leave(a.key, Account.Status.SIGNED_OUT, revoke, null)
+                    events.emit(Event.SignedOut(left.account))
+                    if (failure == null) failure = left.persistFailure
                 }
             }
             if (activeKeyValue != null) deactivate()
             if (previous != null) events.emit(Event.Activated(null, accounts[previous.key]))
             events.emit(Event.Change)
+            failure?.let { throw it }
         }
         if (!endSession) return null
         return client.createEndSessionRequest(postLogoutRedirectURI = postLogoutRedirectURI, context = jsonObjectOf("all" to true))
@@ -435,11 +440,12 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public suspend fun end(key: String, reason: String? = null): Account? = serial {
         val a = accounts[key]
         if (a == null || (a.status != Account.Status.SIGNED_IN && a.status != Account.Status.TOKENS_MISSING)) return@serial a
-        val (account, _) = leave(key, Account.Status.ENDED, false, reason)
+        val left = leave(key, Account.Status.ENDED, false, reason)
         // During its onActivate the account is not active yet; activation sees the status when the hook returns.
         if (activating != key) afterLeaving(key)
-        events.emit(Event.Ended(account, reason))
+        events.emit(Event.Ended(left.account, reason))
         events.emit(Event.Change)
+        left.persistFailure?.let { throw it }
         accounts[key]
     }
 
@@ -482,7 +488,10 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     private fun mustGet(key: String): Account = accounts[key] ?: throw OIDCError(OIDCError.Kind.GENERAL, "No account $key", code = "no_account")
 
     /** Runs onLeave, drops the tokens and records the new status. */
-    private suspend fun leave(key: String, status: Account.Status, revoke: Boolean, reason: String?): Pair<Account, String?> {
+    /** What [leave] did: the account as it left, its ID token, and a failure to write the list (thrown after the events). */
+    private class Left(val account: Account, val idToken: String?, val persistFailure: Exception?)
+
+    private suspend fun leave(key: String, status: Account.Status, revoke: Boolean, reason: String?): Left {
         val a = mustGet(key)
         val cached = runCatching { tokens.get(key) }.getOrNull()
         val onLeave = options.onLeave
@@ -500,8 +509,17 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         runCatching { tokens.delete(key, revoke) }
         setStatus(key, status)
         if (reason != null) accounts[key]?.let { accounts[key] = it.copy(endedReason = reason) }
-        persist()
-        return (accounts[key] ?: a).copy(status = status) to cached?.idToken
+        // The status has changed in memory whatever the store does: the caller emits its event first and throws this
+        // after, so an account is never ended without the Ended (or SignedOut) event that says so.
+        val failure = try {
+            persist()
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e
+        }
+        return Left((accounts[key] ?: a).copy(status = status), cached?.idToken, failure)
     }
 
     /** When the account that left was the active one, the most recently added signed-in account takes over. */
@@ -680,7 +698,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         } catch (e: OIDCError) {
             if (e.code != "store_error") throw e
             val nowMs = now.toEpochMilli()
-            val (first, past) = serial { noteFailure(jti, nowMs) }
+            val (first, past) = serial { noteFailure(jti, nowMs, (event.iat * 1000).toLong()) }
             serial { addRetry(jti, Retry(event, boundFor(event, first), retrySeq++)) }
             if (!past) throw e
             OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: a security event could not be applied within its window; it is acknowledged and retried on each poll (jti $jti)")
@@ -698,11 +716,16 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         }
     }
 
-    /** Records a failure; returns its first failure (0 when evicted earlier) and whether it is past the window. */
-    private fun noteFailure(jti: String, nowMs: Long): Pair<Long, Boolean> {
+    /**
+     * Records a failure; returns its first failure (0 when evicted earlier) and whether it is past the window. A SET
+     * issued more than the window ago is past it whatever was recorded, so a jti forgotten by both [firstFailure]
+     * and [pastBound] still gets no fresh window; one without an `iat` relies on the record alone.
+     */
+    private fun noteFailure(jti: String, nowMs: Long, iatMs: Long): Pair<Long, Boolean> {
+        val oldIat = iatMs > 0 && nowMs - iatMs > failureWindowMs
         if (jti in pastBound) return 0L to true
         val first = firstFailure[jti]
-        if (first != null) return first to (nowMs - first >= failureWindowMs)
+        if (first != null) return first to (oldIat || nowMs - first >= failureWindowMs)
         firstFailure[jti] = nowMs
         while (firstFailure.size > failureCap) {
             val oldest = firstFailure.keys.first()
@@ -710,7 +733,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             pastBound.add(oldest)
             while (pastBound.size > failureCap) pastBound.remove(pastBound.first())
         }
-        return nowMs to (failureWindowMs <= 0)
+        return nowMs to (oldIat || failureWindowMs <= 0)
     }
 
     private fun addRetry(jti: String, retry: Retry) {
@@ -739,6 +762,15 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             }
             val (jti, retry) = batch[done]
             done += 1
+            // Older than the tokens' absolute lifetime: every token its bound covers has expired since.
+            val lifetime = tokens.cache.absoluteLifetimeMs
+            if (lifetime > 0 && now.toEpochMilli() - retry.boundMs > lifetime) {
+                serial {
+                    retries.remove(jti)
+                    firstFailure.remove(jti)
+                }
+                continue
+            }
             val subject = retry.event.subject ?: continue
             try {
                 applyRevocation(retry.event, subject, retry.boundMs)

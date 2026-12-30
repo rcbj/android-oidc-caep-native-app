@@ -343,7 +343,9 @@ internal class TokenCache(
 ) {
     val keys: CacheKeyProvider? = options.keyProvider ?: store.cacheKeyProvider
     private val idleMs = if (lifetimes) options.idleTimeoutSec * 1000 else 0
-    private val absoluteMs = if (lifetimes) options.absoluteLifetimeSec * 1000 else 0
+    private val absoluteMs: Long = if (lifetimes) options.absoluteLifetimeSec * 1000 else 0L
+    /** The absolute lifetime in ms, 0 when off. */
+    val absoluteLifetimeMs: Long get() = absoluteMs
 
     init {
         if (keys == null) warnUnsealedOnce(store, "TokenCacheOptions.keyProvider (or TokenStore.cacheKeyProvider)")
@@ -396,10 +398,12 @@ internal class TokenCache(
         store.set(slot, encode(slot, data, now, now))
     }
 
-    /** Replaces exactly what was read, keeping its `createdAt`; false when the slot changed or emptied meanwhile. */
+    /**
+     * Replaces exactly what was read, keeping its `createdAt` (an unknown one stays unknown, 0: a refresh is not a
+     * sign-in); false when the slot changed or emptied meanwhile.
+     */
     suspend fun replace(read: Entry, data: ByteArray): Boolean = withContext(Dispatchers.IO) {
-        val now = nowMs()
-        store.compareAndSet(read.slot, read.stored, encode(read.slot, data, if (read.createdAt > 0) read.createdAt else now, now))
+        store.compareAndSet(read.slot, read.stored, encode(read.slot, data, read.createdAt, nowMs()))
     }
 
     /** Removes exactly what was read; false when the slot changed (a newer write by somebody else stays). */
