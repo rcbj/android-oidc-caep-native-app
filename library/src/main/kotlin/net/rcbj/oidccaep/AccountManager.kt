@@ -762,8 +762,9 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             }
             val (jti, retry) = batch[done]
             done += 1
-            // Older than the tokens' absolute lifetime (30 days when it is off) plus the slack: every token its bound
-            // covers has expired since.
+            // Older than the tokens' absolute lifetime plus the slack: every token its bound covers has expired
+            // since. With the lifetime off, RETRY_MAX_AGE_MS (30 days) is how long a retry is retained, not a time
+            // by which its tokens have expired.
             val lifetime = tokens.cache.absoluteLifetimeMs.let { if (it > 0) it else RETRY_MAX_AGE_MS }
             if (now.toEpochMilli() - retry.boundMs > lifetime + SIGN_IN_SLACK_MS) {
                 serial {
