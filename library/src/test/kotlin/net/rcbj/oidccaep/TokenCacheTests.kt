@@ -658,6 +658,70 @@ class TokenCacheRevocationTests {
         assertNull(TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
     }
 
+    @Test fun testAPartlyFailedRemovalReportsEveryAccountOnce() = runBlocking {
+        // Two accounts named by one subject (the same address); the removal of one of them fails, first or second.
+        for (failing in listOf(0, 1)) {
+            val op = StubOP()
+            var failSlot: String? = null
+            val store = object : TokenStore {
+                val inner = PlainStore()
+                override suspend fun get(key: String) = inner.get(key)
+                override suspend fun set(key: String, value: ByteArray) = inner.set(key, value)
+                override suspend fun delete(key: String) = if (key == failSlot) throw IllegalStateException("disk full") else inner.delete(key)
+                override val isPersistent: Boolean get() = false
+            }
+            val keys = fixedKeys("a")
+            val accounts = managerOver(store, keys, op).restore()
+            val alice = accounts.signIn(StubBrowser(op)).account.key
+            op.sub = "user-2"
+            val bob = accounts.addAccount(StubBrowser(op)).account.key
+            val both = listOf(alice, bob)
+            val ended = Collections.synchronizedList(mutableListOf<String>())
+            accounts.events.subscribe { if (it is AccountManager.Event.Ended) ended.add(it.account.key) }
+            failSlot = CacheSeal.slot(keys, TokenCache.NS_TOKENS, both[failing])
+            val revoked = event(RISC.ACCOUNT_DISABLED, Subject.email("alice@example.test"))
+            assertThrowsCode("store_error") { accounts.revokeFor(revoked) }
+            // Both were reported and ended; the other one's tokens are gone, the failing one's are still there.
+            assertEquals(both.toSet(), ended.toSet())
+            assertEquals(2, ended.size)
+            for (k in both) assertEquals(Account.Status.ENDED, accounts.get(k)?.status)
+            val reader = TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
+            assertNull(reader.get(both[1 - failing]))
+            assertNotNull(reader.get(both[failing]))
+            // Redelivered once the store works: the remaining tokens go, and nobody is reported twice.
+            failSlot = null
+            assertEquals(listOf(both[failing]), accounts.revokeFor(revoked))
+            assertNull(reader.get(both[failing]))
+            assertEquals(2, ended.size)
+            accounts.close()
+        }
+    }
+
+    @Test fun testARemovalPassGoesOnPastAnAccountThatFails() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val keys = fixedKeys("a")
+        var failFor: String? = null
+        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys),
+            onLeave = { a, _ -> if (a.key == failFor) throw IllegalStateException("hook failed") })).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        op.sub = "user-2"
+        val bob = accounts.addAccount(StubBrowser(op)).account.key
+        failFor = alice
+        val revoked = event(RISC.ACCOUNT_DISABLED, Subject.email("alice@example.test"))
+        assertThrowsCode("store_error") { accounts.revokeFor(revoked) }
+        // The first account's hook threw; the second was still ended and its tokens removed.
+        assertEquals(Account.Status.ENDED, accounts.get(bob)?.status)
+        val reader = TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
+        assertNull(reader.get(bob))
+        assertNull(reader.get(alice))
+        // Redelivered: the first account, still signed in, is ended now.
+        failFor = null
+        assertEquals(listOf(alice), accounts.revokeFor(revoked))
+        assertEquals(Account.Status.ENDED, accounts.get(alice)?.status)
+        accounts.close()
+    }
+
     @Test fun testActivationOfExpiredTokensWithoutARefreshTokenIsTokensMissing() = runBlocking {
         val op = StubOP()
         val store = PlainStore()

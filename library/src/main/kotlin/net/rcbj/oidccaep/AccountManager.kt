@@ -628,13 +628,27 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING || tokensHeld(it.key)
         }
         val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
+        // Every account is reported as it is ended (Ended, onLeave, its status persisted), before its tokens are
+        // removed, and stays in the list as ended. So a removal that fails cannot hide an account a redelivery
+        // would no longer find: the ones already reported are not reported again, and the one whose tokens are
+        // still there is affected again (above). The pass goes on past an account that fails (a hook that
+        // throws, a store that refuses, an entry that does not open, which is removed by its slot all the same)
+        // and throws once at the end.
+        var failure: Exception? = null
         for (a in affected) {
-            if (event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE) dropTokens(a.key) else end(a.key, reason)
+            try {
+                if (event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE) dropTokens(a.key) else end(a.key, reason)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: ending an account for a security event failed; the event is left for redelivery: ${e.javaClass.simpleName}")
+                if (failure == null) failure = e
+            }
             runCatching { tokens.delete(a.key) }
         }
         // The tokens must be gone: a removal that failed leaves the SET unacknowledged, for redelivery.
-        if (affected.any { tokensHeld(it.key) }) {
-            throw OIDCError(OIDCError.Kind.GENERAL, "An account's tokens could not be removed; the event is left for redelivery", code = "store_error")
+        if (failure != null || affected.any { tokensHeld(it.key) }) {
+            throw OIDCError(OIDCError.Kind.GENERAL, "An account's tokens could not be removed; the event is left for redelivery", code = "store_error", cause = failure)
         }
         return affected.map { it.key }
     }
