@@ -958,12 +958,46 @@ class TokenCacheRevocationTests {
         val alice = accounts.signIn(StubBrowser(op)).account.key
         store.failing.add(tokenSlot(keys, alice))
         val now = Instant.now().epochSecond
+        // Past the lifetime, but within its 60 s slack: kept.
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-slack", now - 3600 - 30))
         accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-stale", now - 7200))
         accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-fresh", now))
-        assertEquals(listOf("jti-stale", "jti-fresh"), accounts.pendingRetries())
+        assertEquals(listOf("jti-slack", "jti-stale", "jti-fresh"), accounts.pendingRetries())
         accounts.retryPending()
-        // The stale one is dropped without a try; the fresh one failed and stays.
-        assertEquals(listOf("jti-fresh"), accounts.pendingRetries())
+        // The stale one is dropped without a try; the others failed and stay.
+        assertEquals(setOf("jti-slack", "jti-fresh"), accounts.pendingRetries().toSet())
+    }
+
+    @Test fun testWithNoAbsoluteLifetimeARetryIsDroppedAtThirtyDays() = runBlocking {
+        val op = StubOP()
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store,
+            tokenCache = TokenCacheOptions(absoluteLifetimeSec = 0, keyProvider = keys))).restore()
+        accounts.failureWindowMs = 0
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        store.failing.add(tokenSlot(keys, alice))
+        val now = Instant.now().epochSecond
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-31d", now - 31 * 86_400))
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-29d", now - 29 * 86_400))
+        accounts.retryPending()
+        assertEquals(listOf("jti-29d"), accounts.pendingRetries())
+    }
+
+    @Test fun testCredentialChangeWhileTheListCannotBeWrittenIsStillReported() = runBlocking {
+        val op = StubOP()
+        val store = FailingWrites()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        val updated = Collections.synchronizedList(mutableListOf<Account.Status>())
+        accounts.events.subscribe { if (it is AccountManager.Event.Updated) updated.add(it.account.status) }
+        store.failing.add(CacheSeal.slot(keys, TokenCache.NS_ACCOUNTS, "accounts"))
+        val changed = setEvent(CAEP.CREDENTIAL_CHANGE, Subject.issSub(ISSUER, "user-1"), "jti-cred", Instant.now().epochSecond)
+        // Updated is emitted, and the failed write is then thrown, leaving the SET for redelivery.
+        assertThrowsCode("store_error") { accounts.revokeFor(changed) }
+        assertEquals(listOf(Account.Status.TOKENS_MISSING), updated.toList())
+        assertEquals(Account.Status.TOKENS_MISSING, accounts.get(alice)?.status)
     }
 
     @Test fun testAReplaceKeepsAnUnknownCreationTimeUnknown() = runBlocking {

@@ -762,9 +762,10 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             }
             val (jti, retry) = batch[done]
             done += 1
-            // Older than the tokens' absolute lifetime: every token its bound covers has expired since.
-            val lifetime = tokens.cache.absoluteLifetimeMs
-            if (lifetime > 0 && now.toEpochMilli() - retry.boundMs > lifetime) {
+            // Older than the tokens' absolute lifetime (30 days when it is off) plus the slack: every token its bound
+            // covers has expired since.
+            val lifetime = tokens.cache.absoluteLifetimeMs.let { if (it > 0) it else RETRY_MAX_AGE_MS }
+            if (now.toEpochMilli() - retry.boundMs > lifetime + SIGN_IN_SLACK_MS) {
                 serial {
                     retries.remove(jti)
                     firstFailure.remove(jti)
@@ -874,9 +875,18 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         runCatching { tokens.delete(key) }
         if (accounts[key]?.status == Account.Status.SIGNED_IN) {
             setStatus(key, Account.Status.TOKENS_MISSING)
-            persist()
+            // As in leave(): the event first, then a failure to write the list.
+            val failure = try {
+                persist()
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
             events.emit(Event.Updated(accounts[key]!!))
             events.emit(Event.Change)
+            failure?.let { throw it }
         }
     }
 
@@ -886,6 +896,9 @@ public class AccountManager(public val client: OIDCClient, internal val options:
 
         /** A bounded revocation also covers tokens written this long after its bound (clock skew). */
         private const val SIGN_IN_SLACK_MS = 60_000L
+
+        /** How long a retry is kept when the tokens have no absolute lifetime: the default lifetime, 30 days. */
+        private const val RETRY_MAX_AGE_MS = 30L * 86_400_000L
 
         public val revokingEvents: List<String> = listOf(CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
             RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED)

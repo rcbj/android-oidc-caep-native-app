@@ -50,7 +50,7 @@ After that, the SET is acknowledged and the revocation goes on a retry list of u
 
 Each poll first retries at most 100 entries or 2 seconds' worth. It starts with the entries the last poll did not try, and logs once when that budget runs out.
 
-A redelivery or a retry removes only tokens written at or before min(`iat`, first failure) plus 60 seconds. So a sign-in after the event stays signed in. Tokens whose time cannot be read count as covered. An entry older than the absolute lifetime is dropped, because every token it covers has expired by then. The retry list is held in memory only.
+A redelivery or a retry removes only tokens written at or before min(`iat`, first failure) plus 60 seconds. So a sign-in after the event stays signed in. Tokens whose time cannot be read count as covered. An entry older than the absolute lifetime plus 60 seconds (30 days when the lifetime is off) is dropped, because every token it covers has expired by then. The retry list is held in memory only.
 
 ## Upgrading
 
