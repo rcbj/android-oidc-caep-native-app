@@ -736,6 +736,151 @@ class TokenCacheRevocationTests {
         accounts.close()
     }
 
+    /** A store whose delete fails for the slots named. */
+    private class FailingDeletes : TokenStore {
+        val inner = PlainStore()
+        val failing: MutableSet<String> = Collections.synchronizedSet(HashSet())
+        override suspend fun get(key: String) = inner.get(key)
+        override suspend fun set(key: String, value: ByteArray) = inner.set(key, value)
+        override suspend fun delete(key: String) = if (key in failing) throw IllegalStateException("disk full") else inner.delete(key)
+        override val isPersistent: Boolean get() = false
+    }
+
+    private fun setEvent(type: String, subId: JsonObject, jti: String, iat: Long): SecurityEvent {
+        val set = jsonObjectOf("iss" to ISSUER, "jti" to jti, "iat" to iat, "events" to jsonObjectOf(type to emptyJsonObject), "sub_id" to subId)
+        return SecurityEvent(type, emptyJsonObject, set, "")
+    }
+
+    private fun tokenSlot(keys: CacheKeyProvider, key: String) = CacheSeal.slot(keys, TokenCache.NS_TOKENS, key)
+
+    @Test fun testAFailedRevocationIsRedeliveredForFifteenMinutesThenRetriedOnEachPoll() = runBlocking {
+        val op = StubOP()
+        val clock = java.util.concurrent.atomic.AtomicReference(Instant.now())
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val client = makeClient(op) { it.copy(now = { clock.get() }) }
+        val accounts = AccountManager(client, AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys))).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        store.failing.add(tokenSlot(keys, alice))
+        val revoked = setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-window", clock.get().epochSecond)
+        assertThrowsCode("store_error") { accounts.revokeFor(revoked) }
+        // On the retry list from the first failure: the receiver may give up on the SET before the window ends.
+        assertEquals(listOf("jti-window"), accounts.pendingRetries())
+        clock.set(clock.get().plusSeconds(14 * 60))
+        assertThrowsCode("store_error") { accounts.revokeFor(revoked) }
+        clock.set(clock.get().plusSeconds(60))
+        // Fifteen minutes after the first failure: acknowledged, and left to the retries.
+        assertEquals(emptyList<String>(), accounts.revokeFor(revoked))
+        assertEquals(listOf("jti-window"), accounts.pendingRetries())
+        accounts.retryPending()
+        assertEquals(listOf("jti-window"), accounts.pendingRetries())
+        store.failing.clear()
+        accounts.retryPending()
+        assertTrue(accounts.pendingRetries().isEmpty())
+        assertNull(TokenManager(client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
+    }
+
+    @Test fun testARetryRemovesOnlyTokensWrittenByItsBound() = runBlocking {
+        for (minutesBefore in listOf(10L, 0L)) {
+            val op = StubOP()
+            val store = FailingDeletes()
+            val keys = fixedKeys("a")
+            val accounts = managerOver(store, keys, op).restore()
+            accounts.failureWindowMs = 0
+            val alice = accounts.signIn(StubBrowser(op)).account.key
+            store.failing.add(tokenSlot(keys, alice))
+            // The event's iat is the bound: ten minutes before the tokens were written, or when they were.
+            val iat = Instant.now().epochSecond - minutesBefore * 60
+            accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-bound", iat))
+            assertEquals(listOf("jti-bound"), accounts.pendingRetries())
+            store.failing.clear()
+            accounts.retryPending()
+            assertTrue(accounts.pendingRetries().isEmpty())
+            val held = TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice)
+            if (minutesBefore > 0) assertNotNull("written after the bound plus 60 s: kept", held) else assertNull("covered: removed", held)
+        }
+    }
+
+    @Test fun testAJtiEvictedFromTheFailureMapGetsNoFreshWindow() = runBlocking {
+        val op = StubOP()
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        accounts.failureCap = 1
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        store.failing.add(tokenSlot(keys, alice))
+        val subject = Subject.issSub(ISSUER, "user-1")
+        val first = setEvent(RISC.ACCOUNT_DISABLED, subject, "jti-1", Instant.now().epochSecond)
+        val second = setEvent(RISC.ACCOUNT_DISABLED, subject, "jti-2", Instant.now().epochSecond)
+        assertThrowsCode("store_error") { accounts.revokeFor(first) }
+        // The second failure evicts the first from a map of one.
+        assertThrowsCode("store_error") { accounts.revokeFor(second) }
+        // Redelivered at once: past the bound, so acknowledged; the second is still in its window.
+        assertEquals(emptyList<String>(), accounts.revokeFor(first))
+        assertThrowsCode("store_error") { accounts.revokeFor(second) }
+        assertEquals(setOf("jti-1", "jti-2"), accounts.pendingRetries().toSet())
+    }
+
+    @Test fun testEachPollRetriesWithinItsBudgetAndRotates() = runBlocking {
+        val op = StubOP()
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        accounts.failureWindowMs = 0
+        accounts.retryBudgetEntries = 1
+        val keysBySub = LinkedHashMap<String, String>()
+        for (sub in listOf("user-1", "user-2", "user-3")) {
+            op.sub = sub
+            keysBySub[sub] = (if (keysBySub.isEmpty()) accounts.signIn(StubBrowser(op)) else accounts.addAccount(StubBrowser(op))).account.key
+        }
+        for (k in keysBySub.values) store.failing.add(tokenSlot(keys, k))
+        for (sub in keysBySub.keys) accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, sub), "jti-$sub", Instant.now().epochSecond))
+        assertEquals(listOf("jti-user-1", "jti-user-2", "jti-user-3"), accounts.pendingRetries())
+        // user-1's removal keeps failing; the others' work now.
+        store.failing.retainAll(setOf(tokenSlot(keys, keysBySub["user-1"]!!)))
+        val logged = Collections.synchronizedList(mutableListOf<String>())
+        val previous = OIDCLog.handler
+        OIDCLog.handler = { _, message -> if ("retry budget" in message) logged.add(message) }
+        try {
+            accounts.retryPending()
+            // One entry tried (user-1, which failed and went to the back), and one line for the budget.
+            assertEquals(listOf("jti-user-2", "jti-user-3", "jti-user-1"), accounts.pendingRetries())
+            assertEquals(1, logged.size)
+            accounts.retryPending()
+            assertEquals(listOf("jti-user-3", "jti-user-1"), accounts.pendingRetries())
+            accounts.retryPending()
+            assertEquals(listOf("jti-user-1"), accounts.pendingRetries())
+            assertEquals(3, logged.size)
+        } finally {
+            OIDCLog.handler = previous
+        }
+        val reader = TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
+        assertNull(reader.get(keysBySub["user-2"]!!))
+        assertNull(reader.get(keysBySub["user-3"]!!))
+        assertNotNull(reader.get(keysBySub["user-1"]!!))
+    }
+
+    @Test fun testTheRetriesRunAtTheStartOfEachPoll() = runBlocking {
+        val op = StubOP()
+        val store = FailingDeletes()
+        val keys = fixedKeys("a")
+        val accounts = managerOver(store, keys, op).restore()
+        accounts.failureWindowMs = 0
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        val active = accounts.getTokenSet()
+        store.failing.add(tokenSlot(keys, alice))
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-poll", Instant.now().epochSecond))
+        assertEquals(listOf("jti-poll"), accounts.pendingRetries())
+        store.failing.clear()
+        val receiver = accounts.attach(SSFReceiver(SSFReceiverConfiguration(transmitterIssuer = ISSUER,
+            authorization = SSFAuthorization.oidc(accounts.client) { active },
+            pollInterval = 3600.0, transport = op, onEventReceived = null)))
+        // catchUp polls once: the retries run first, before the poll request.
+        receiver.start(catchUp = true)
+        receiver.stop()
+        assertTrue(accounts.pendingRetries().isEmpty())
+    }
+
     @Test fun testActivationOfExpiredTokensWithoutARefreshTokenIsTokensMissing() = runBlocking {
         val op = StubOP()
         val store = PlainStore()

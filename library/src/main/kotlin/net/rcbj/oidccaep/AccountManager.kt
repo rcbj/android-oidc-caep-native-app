@@ -629,17 +629,147 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         // requestEvents refuses afterwards, before any handler is registered.
         receiver.requestEvents(revokingEvents.filter { it.startsWith(RISC_EVENT_BASE) })
         for (type in revokingEvents) receiver.onEvent(type) { event -> revokeFor(event) }
+        receiver.addPollHook { retryPending() }
         return receiver
     }
+
+    /**
+     * A revocation that failed here (store_error) is bounded per `jti`. The SET is left unacknowledged, for
+     * redelivery, for [failureWindowMs] (15 minutes) from its first failure; after that it is acknowledged and the
+     * revocation waits in [retries], which each poll works through ([retryPending]). It is put there at the FIRST
+     * failure already, because the receiver gives up on a SET after `maxDeliveryAttempts` (five by default, well
+     * inside the window) and acknowledges it without asking again. Every delivery after the first failure, and every
+     * retry, is bounded by min(iat, first failure): it removes only the accounts whose tokens were written at or
+     * before that bound plus [SIGN_IN_SLACK_MS], so a sign-in after the event is never undone by it; tokens whose
+     * time cannot be read count as covered. All of it is in memory only, like [pendingOutcomes]: a restart forgets
+     * it, and the transmitter's redelivery, or the tokens' own lifetimes, are what remain.
+     */
+    private class Retry(val event: SecurityEvent, val boundMs: Long, val seq: Long)
+
+    /** First failure (ms) per jti, oldest first, at most [failureCap]. */
+    private val firstFailure = LinkedHashMap<String, Long>()
+    /** Jtis evicted from [firstFailure]: past the bound for good, never a fresh window. At most [failureCap]. */
+    private val pastBound = LinkedHashSet<String>()
+    /**
+     * Revocations waiting to be retried, by jti, at most [retryCap]. Kept in the order to try them: one that fails
+     * goes to the back, which is the rotating cursor ([retryPending]). Its age is [Retry.seq].
+     */
+    private val retries = LinkedHashMap<String, Retry>()
+    private var retrySeq = 0L
+
+    internal var failureWindowMs: Long = 15 * 60_000L
+    internal var failureCap: Int = 10_000
+    internal var retryCap: Int = 10_000
+    internal var retryBudgetEntries: Int = 100
+    internal var retryBudgetMs: Long = 2_000
+    internal suspend fun pendingRetries(): List<String> = serial { retries.keys.toList() }
 
     /** What [attach] acts on for one event. Returns the keys of the accounts whose tokens were removed. */
     internal suspend fun revokeFor(event: SecurityEvent): List<String> {
         val subject = event.subject ?: return emptyList()
-        if (listUnreadable) return revokeWhileUnreadable(event, subject)
+        val jti = event.jti
+        val earlier = serial { firstFailure[jti] ?: if (jti in pastBound) 0L else null }
+        val bound = earlier?.let { boundFor(event, it) }
+        try {
+            val removed = applyRevocation(event, subject, bound)
+            serial {
+                firstFailure.remove(jti)
+                retries.remove(jti)
+            }
+            return removed
+        } catch (e: OIDCError) {
+            if (e.code != "store_error") throw e
+            val nowMs = now.toEpochMilli()
+            val (first, past) = serial { noteFailure(jti, nowMs) }
+            serial { addRetry(jti, Retry(event, boundFor(event, first), retrySeq++)) }
+            if (!past) throw e
+            OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: a security event could not be applied within its window; it is acknowledged and retried on each poll (jti $jti)")
+            return emptyList()
+        }
+    }
+
+    /** min(iat, first failure); a first failure not known (an evicted jti) or no iat leaves the other. */
+    private fun boundFor(event: SecurityEvent, firstMs: Long): Long {
+        val iatMs = (event.iat * 1000).toLong()
+        return when {
+            iatMs <= 0 -> if (firstMs > 0) firstMs else now.toEpochMilli()
+            firstMs <= 0 -> iatMs
+            else -> minOf(iatMs, firstMs)
+        }
+    }
+
+    /** Records a failure; returns its first failure (0 when evicted earlier) and whether it is past the window. */
+    private fun noteFailure(jti: String, nowMs: Long): Pair<Long, Boolean> {
+        if (jti in pastBound) return 0L to true
+        val first = firstFailure[jti]
+        if (first != null) return first to (nowMs - first >= failureWindowMs)
+        firstFailure[jti] = nowMs
+        while (firstFailure.size > failureCap) {
+            val oldest = firstFailure.keys.first()
+            firstFailure.remove(oldest)
+            pastBound.add(oldest)
+            while (pastBound.size > failureCap) pastBound.remove(pastBound.first())
+        }
+        return nowMs to (failureWindowMs <= 0)
+    }
+
+    private fun addRetry(jti: String, retry: Retry) {
+        val had = retries[jti]
+        // The bound is fixed by the first failure: a later one never widens it.
+        retries[jti] = if (had != null && had.boundMs <= retry.boundMs) had else retry
+        while (retries.size > retryCap) {
+            val oldest = retries.entries.minByOrNull { it.value.seq }!!.key
+            retries.remove(oldest)
+            OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: the retry list is full; the oldest revocation was dropped (jti $oldest)")
+        }
+    }
+
+    /**
+     * One poll's share of [retries]: at most [retryBudgetEntries] entries or [retryBudgetMs], starting where the last
+     * poll stopped, so an entry that keeps failing cannot starve the rest. Logs once when the budget runs out.
+     */
+    internal suspend fun retryPending() {
+        val batch = serial { retries.entries.map { it.key to it.value } }
+        val began = System.nanoTime()
+        var done = 0
+        while (done < batch.size) {
+            if (done >= retryBudgetEntries || (System.nanoTime() - began) / 1_000_000 >= retryBudgetMs) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: the retry budget for this poll is used; ${batch.size - done} revocations wait for the next")
+                break
+            }
+            val (jti, retry) = batch[done]
+            done += 1
+            val subject = retry.event.subject ?: continue
+            try {
+                applyRevocation(retry.event, subject, retry.boundMs)
+                serial {
+                    retries.remove(jti)
+                    firstFailure.remove(jti)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: retrying a revocation failed; it stays on the list (jti $jti): ${e.javaClass.simpleName}")
+                // To the back: the next poll starts with the entries not tried yet.
+                serial { retries.remove(jti)?.let { retries[jti] = it } }
+            }
+        }
+    }
+
+    /** Whether a bounded revocation covers [key]: its tokens were written at or before the bound (plus slack). */
+    private suspend fun coveredBy(key: String, boundMs: Long?): Boolean {
+        if (boundMs == null) return true
+        val created = runCatching { tokens.cache.read(key)?.let { e -> e.createdAt.also { e.data.fill(0) } } }.getOrNull()
+        return created == null || created <= 0 || created <= boundMs + SIGN_IN_SLACK_MS
+    }
+
+    private suspend fun applyRevocation(event: SecurityEvent, subject: JsonObject, bound: Long?): List<String> {
+        if (listUnreadable) return revokeWhileUnreadable(event, subject, bound)
         // An account already ended whose tokens are still there (a removal that failed on an earlier delivery) is
         // affected too: this delivery removes them.
         val affected = accountsForSubject(subject).filter {
-            it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING || tokensHeld(it.key)
+            (it.status == Account.Status.SIGNED_IN || it.status == Account.Status.TOKENS_MISSING || tokensHeld(it.key)) &&
+                coveredBy(it.key, bound)
         }
         val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
         // Every account is reported as it is ended (Ended, onLeave, its status persisted), before its tokens are
@@ -676,7 +806,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
      * applied when the list opens ([persist]). Any other subject cannot be matched without the list: the handler
      * throws, so the SET is not acknowledged and the transmitter sends it again.
      */
-    private suspend fun revokeWhileUnreadable(event: SecurityEvent, subject: JsonObject): List<String> {
+    private suspend fun revokeWhileUnreadable(event: SecurityEvent, subject: JsonObject, bound: Long?): List<String> {
         val issSub = if (subject.string("format") == "complex") subject["user"].objectValue else subject
         val iss = issSub?.string("iss")
         val sub = issSub?.string("sub")
@@ -684,6 +814,7 @@ public class AccountManager(public val client: OIDCClient, internal val options:
             throw OIDCError(OIDCError.Kind.GENERAL, "The account list cannot be read yet; the event is left for redelivery", code = "store_error")
         }
         val key = accountKey(iss, sub)
+        if (!coveredBy(key, bound)) return emptyList()
         val tokensOnly = event.type == CAEP.CREDENTIAL_CHANGE || event.type == CAEP.TOKEN_CLAIMS_CHANGE
         val reason = event.reasonUser?.get("en") ?: "Security event: ${event.name}"
         val known = serial { accounts[key] != null }
@@ -720,6 +851,9 @@ public class AccountManager(public val client: OIDCClient, internal val options:
     public companion object {
         /** The events [attach] removes tokens on. */
         private const val RISC_EVENT_BASE = "https://schemas.openid.net/secevent/risc/event-type/"
+
+        /** A bounded revocation also covers tokens written this long after its bound (clock skew). */
+        private const val SIGN_IN_SLACK_MS = 60_000L
 
         public val revokingEvents: List<String> = listOf(CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
             RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED)

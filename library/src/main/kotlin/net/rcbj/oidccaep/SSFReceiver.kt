@@ -171,6 +171,8 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
     private val anyHandlers = mutableListOf<SecurityEventHandler>()
     private val unhandledHandlers = mutableListOf<SecurityEventHandler>()
     private val errorHandlers = mutableListOf<SSFErrorHandler>()
+    /** Run at the start of every poll ([AccountManager.attach]'s retries); a throw is logged and the poll goes on. */
+    private val pollHooks = mutableListOf<suspend () -> Unit>()
     private val handlerLock = Any()
 
     /** Transmitter metadata, once discovered. */
@@ -535,8 +537,21 @@ public class SSFReceiver(public val configuration: SSFReceiverConfiguration) {
         return result.getOrThrow()
     }
 
+    internal fun addPollHook(hook: suspend () -> Unit) {
+        synchronized(handlerLock) { pollHooks.add(hook) }
+    }
+
     private suspend fun pollOnce(): PollResult {
         val endpoint = pollEndpoint()
+        for (hook in synchronized(handlerLock) { pollHooks.toList() }) {
+            try {
+                hook()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "SSFReceiver: a poll hook failed: ${e.javaClass.simpleName}")
+            }
+        }
         val ack = pendingAcks.toList()
         pendingAcks.clear()
         val setErrs = LinkedHashMap(pendingErrs)

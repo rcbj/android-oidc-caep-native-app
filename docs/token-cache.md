@@ -42,6 +42,16 @@ The cache tells two cases apart:
 - **It may open later.** The provider holds no key for the envelope's `kid` (a rotation that dropped the key, or the in-memory fallback reading an entry the Keystore key sealed), or the provider or the Keystore failed. The read reports no tokens and the entry is **kept**.
 - **It never opens.** It is not an envelope, or its tag fails under a key the provider holds (a changed byte, another slot or store). The entry is **deleted**.
 
+## A revocation that cannot be applied
+
+When a security event's tokens cannot be removed here (the store refuses, the account list does not open), `attach`'s handler throws and the SET is left unacknowledged, so the transmitter sends it again. This lasts at most 15 minutes from the event's first failure, tracked by `jti` for up to 10,000 SETs. A SET that drops out of that record counts as past its 15 minutes and is not given a new window.
+
+After that, the SET is acknowledged and the revocation goes on a retry list of up to 10,000 entries. When the list is full, the oldest entry is dropped and logged. The revocation is put on the list at the first failure already, because the receiver stops asking for a SET after `maxDeliveryAttempts`.
+
+Each poll first retries at most 100 entries or 2 seconds' worth. It starts with the entries the last poll did not try, and logs once when that budget runs out.
+
+A redelivery or a retry removes only tokens written at or before min(`iat`, first failure) plus 60 seconds. So a sign-in after the event stays signed in. Tokens whose time cannot be read count as covered. The retry list is held in memory only.
+
 ## Upgrading
 
 The slot of every entry changes, so **every account signs in once more** after the upgrade. Entries written by earlier versions are not read again. They are deleted, not orphaned: `AccountManager.restore()` deletes the raw `accounts` and `active:accounts` keys and each listed account's raw key, and `TokenManager` deletes a raw entry the first time a key misses. After a reinstall, or a backup restored onto another device, the Keystore keys are gone, because they are never backed up. The cache then uses new keys and new slots, so those accounts sign in again; the old entries stay under the old slots, unread. The public API is unchanged: every new parameter has a default and comes last.
