@@ -948,40 +948,44 @@ class TokenCacheRevocationTests {
         assertThrowsCode("store_error") { accounts.revokeFor(undated) }
     }
 
-    @Test fun testARetryOlderThanTheAbsoluteLifetimeIsDropped() = runBlocking {
+    /** One retry whose removal keeps failing, bounded at the clock's start; returns the manager and the clock. */
+    private fun failingRetry(absoluteLifetimeSec: Long) = runBlocking {
         val op = StubOP()
+        val clock = java.util.concurrent.atomic.AtomicReference(Instant.now())
         val store = FailingDeletes()
         val keys = fixedKeys("a")
-        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store,
-            tokenCache = TokenCacheOptions(absoluteLifetimeSec = 3600, keyProvider = keys))).restore()
+        val accounts = AccountManager(makeClient(op) { it.copy(now = { clock.get() }) }, AccountManagerOptions(store = store,
+            tokenCache = TokenCacheOptions(absoluteLifetimeSec = absoluteLifetimeSec, keyProvider = keys))).restore()
         accounts.failureWindowMs = 0
         val alice = accounts.signIn(StubBrowser(op)).account.key
         store.failing.add(tokenSlot(keys, alice))
-        val now = Instant.now().epochSecond
-        // Past the lifetime, but within its 60 s slack: kept.
-        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-slack", now - 3600 - 30))
-        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-stale", now - 7200))
-        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-fresh", now))
-        assertEquals(listOf("jti-slack", "jti-stale", "jti-fresh"), accounts.pendingRetries())
+        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-retry", clock.get().epochSecond))
+        assertEquals(listOf("jti-retry"), accounts.pendingRetries())
+        accounts to clock
+    }
+
+    @Test fun testARetryOlderThanTheAbsoluteLifetimeIsDropped() = runBlocking {
+        val (accounts, clock) = failingRetry(3600)
+        val start = clock.get()
+        // Past the lifetime, but within its 60 s slack: tried (it fails) and kept.
+        clock.set(start.plusSeconds(3600 + 30))
         accounts.retryPending()
-        // The stale one is dropped without a try; the others failed and stay.
-        assertEquals(setOf("jti-slack", "jti-fresh"), accounts.pendingRetries().toSet())
+        assertEquals(listOf("jti-retry"), accounts.pendingRetries())
+        // Past the lifetime and the slack: dropped without a try.
+        clock.set(start.plusSeconds(3600 + 90))
+        accounts.retryPending()
+        assertTrue(accounts.pendingRetries().isEmpty())
     }
 
     @Test fun testWithNoAbsoluteLifetimeARetryIsDroppedAtThirtyDays() = runBlocking {
-        val op = StubOP()
-        val store = FailingDeletes()
-        val keys = fixedKeys("a")
-        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store,
-            tokenCache = TokenCacheOptions(absoluteLifetimeSec = 0, keyProvider = keys))).restore()
-        accounts.failureWindowMs = 0
-        val alice = accounts.signIn(StubBrowser(op)).account.key
-        store.failing.add(tokenSlot(keys, alice))
-        val now = Instant.now().epochSecond
-        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-31d", now - 31 * 86_400))
-        accounts.revokeFor(setEvent(RISC.ACCOUNT_DISABLED, Subject.issSub(ISSUER, "user-1"), "jti-29d", now - 29 * 86_400))
+        val (accounts, clock) = failingRetry(0)
+        val start = clock.get()
+        clock.set(start.plusSeconds(29L * 86_400))
         accounts.retryPending()
-        assertEquals(listOf("jti-29d"), accounts.pendingRetries())
+        assertEquals(listOf("jti-retry"), accounts.pendingRetries())
+        clock.set(start.plusSeconds(30L * 86_400 + 120))
+        accounts.retryPending()
+        assertTrue(accounts.pendingRetries().isEmpty())
     }
 
     @Test fun testCredentialChangeWhileTheListCannotBeWrittenIsStillReported() = runBlocking {
