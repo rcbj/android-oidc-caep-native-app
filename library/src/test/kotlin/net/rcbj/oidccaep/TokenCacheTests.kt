@@ -697,7 +697,7 @@ class TokenCacheRevocationTests {
         }
     }
 
-    @Test fun testARemovalPassGoesOnPastAnAccountThatFails() = runBlocking {
+    @Test fun testAnOnLeaveThatThrowsStillEndsTheAccount() = runBlocking {
         val op = StubOP()
         val store = PlainStore()
         val keys = fixedKeys("a")
@@ -707,18 +707,32 @@ class TokenCacheRevocationTests {
         val alice = accounts.signIn(StubBrowser(op)).account.key
         op.sub = "user-2"
         val bob = accounts.addAccount(StubBrowser(op)).account.key
+        val ended = Collections.synchronizedList(mutableListOf<String>())
+        accounts.events.subscribe { if (it is AccountManager.Event.Ended) ended.add(it.account.key) }
         failFor = alice
-        val revoked = event(RISC.ACCOUNT_DISABLED, Subject.email("alice@example.test"))
-        assertThrowsCode("store_error") { accounts.revokeFor(revoked) }
-        // The first account's hook threw; the second was still ended and its tokens removed.
-        assertEquals(Account.Status.ENDED, accounts.get(bob)?.status)
+        // The SET is acknowledged: the handler returns rather than throwing.
+        val removed = accounts.revokeFor(event(RISC.ACCOUNT_DISABLED, Subject.email("alice@example.test")))
+        assertEquals(setOf(alice, bob), removed.toSet())
+        assertEquals(setOf(alice, bob), ended.toSet())
+        assertEquals(2, ended.size)
         val reader = TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys))
-        assertNull(reader.get(bob))
-        assertNull(reader.get(alice))
-        // Redelivered: the first account, still signed in, is ended now.
-        failFor = null
-        assertEquals(listOf(alice), accounts.revokeFor(revoked))
-        assertEquals(Account.Status.ENDED, accounts.get(alice)?.status)
+        for (k in listOf(alice, bob)) {
+            assertEquals(Account.Status.ENDED, accounts.get(k)?.status)
+            assertNull(reader.get(k))
+        }
+        accounts.close()
+    }
+
+    @Test fun testASignOutCompletesWhenOnLeaveThrows() = runBlocking {
+        val op = StubOP()
+        val store = PlainStore()
+        val keys = fixedKeys("a")
+        val accounts = AccountManager(makeClient(op), AccountManagerOptions(store = store, tokenCache = TokenCacheOptions(keyProvider = keys),
+            onLeave = { _, _ -> throw IllegalStateException("hook failed") })).restore()
+        val alice = accounts.signIn(StubBrowser(op)).account.key
+        accounts.signOut(alice, revoke = false, endSession = false)
+        assertEquals(Account.Status.SIGNED_OUT, accounts.get(alice)?.status)
+        assertNull(TokenManager(accounts.client, store, autoRefresh = false, tokenCache = TokenCacheOptions(keyProvider = keys)).get(alice))
         accounts.close()
     }
 

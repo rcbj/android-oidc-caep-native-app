@@ -97,7 +97,11 @@ public data class AccountManagerOptions(
     public val onActivate: (suspend (Account, AccountAccess) -> Unit)? = null,
     /** Runs when an account stops being the active account (e.g. to stop polling its stream). */
     public val onDeactivate: (suspend (Account) -> Unit)? = null,
-    /** Runs before an account's tokens are deleted by sign-out or [AccountManager.end] (e.g. to delete its CAEP stream while its tokens still work). */
+    /**
+     * Runs before an account's tokens are deleted by sign-out or [AccountManager.end] (e.g. to delete its CAEP stream
+     * while its tokens still work). A throw from it is logged and does not stop the sign-out or the ending: the
+     * account's tokens are still removed and its status recorded.
+     */
     public val onLeave: (suspend (Account, AccountAccess) -> Unit)? = null,
     /**
      * The token cache's lifetimes and keys (docs/token-cache.md). The lifetimes apply to each account's tokens, not to
@@ -482,7 +486,17 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         val a = mustGet(key)
         val cached = runCatching { tokens.get(key) }.getOrNull()
         val onLeave = options.onLeave
-        if (cached != null && onLeave != null) onLeave(a, AccountAccess { force -> tokens.getTokenSet(key, force) })
+        if (cached != null && onLeave != null) {
+            // The application's hook cannot keep an account signed in: a sign-out, or an account a security event
+            // ended, completes whatever it throws.
+            try {
+                onLeave(a, AccountAccess { force -> tokens.getTokenSet(key, force) })
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                OIDCLog.log(OIDCLog.Level.WARNING, "AccountManager: onLeave threw; the account leaves all the same: ${e.javaClass.simpleName}")
+            }
+        }
         runCatching { tokens.delete(key, revoke) }
         setStatus(key, status)
         if (reason != null) accounts[key]?.let { accounts[key] = it.copy(endedReason = reason) }
@@ -631,9 +645,9 @@ public class AccountManager(public val client: OIDCClient, internal val options:
         // Every account is reported as it is ended (Ended, onLeave, its status persisted), before its tokens are
         // removed, and stays in the list as ended. So a removal that fails cannot hide an account a redelivery
         // would no longer find: the ones already reported are not reported again, and the one whose tokens are
-        // still there is affected again (above). The pass goes on past an account that fails (a hook that
-        // throws, a store that refuses, an entry that does not open, which is removed by its slot all the same)
-        // and throws once at the end.
+        // still there is affected again (above). The pass goes on past an account that fails (a store that
+        // refuses, an entry that does not open, which is removed by its slot all the same) and throws once at the
+        // end. A throw from onLeave is not a failure here: leave() logs it and the account ends all the same.
         var failure: Exception? = null
         for (a in affected) {
             try {
